@@ -106,8 +106,8 @@ def _manifest_fallback_urls(manifest_url):
         return []
     path = "/".join(rest)
     return [
-        "https://fastly.jsdelivr.net/gh/%s/%s@%s/%s" % (owner, repo, branch, path),
         "https://api.github.com/repos/%s/%s/contents/%s?ref=%s" % (owner, repo, path, branch),
+        "https://fastly.jsdelivr.net/gh/%s/%s@%s/%s" % (owner, repo, branch, path),
     ]
 
 
