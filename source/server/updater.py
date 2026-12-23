@@ -153,7 +153,12 @@ def fetch_manifest(manifest_url, fetcher=None):
         except ValueError:
             raise
     last_error = None
-    for candidate in [manifest_url] + _manifest_fallback_urls(manifest_url):
+    candidates = [manifest_url] + _manifest_fallback_urls(manifest_url)
+    if len(candidates) > 1:
+        # GitHub Raw endpoints are commonly reset in some networks; try the
+        # API/mirror first and keep the original URL as the final fallback.
+        candidates = candidates[1:] + [candidates[0]]
+    for candidate in candidates:
         try:
             content = _request_bytes(candidate)
             return _resolve_manifest_urls(_parse_manifest(content), candidate)
