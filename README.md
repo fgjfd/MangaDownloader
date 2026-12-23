@@ -44,7 +44,15 @@
 
 ## 项目说明
 
-完整客户端由本地 Python 后端、React Web 前端、15 个站点插件、桌面窗口宿主和自动化测试组成。本仓库维护开源项目说明、法律声明与更新清单（`update.json`）。
+完整客户端由本地 Python 后端、React Web 前端、15 个站点插件、桌面窗口宿主和自动化测试组成。本仓库包含开源项目说明、法律声明、更新清单（`update.json`）以及 `source/` 下的主程序 Python 源代码。
+
+- 主程序代码：`source/run_app.py`
+- 后端与更新检查：`source/server/`
+- 15 个站点插件：`source/sites_data/`
+- 构建与辅助脚本：`source/scripts/`
+- 依赖清单：`source/requirements*.txt`
+
+> 开源源码目录不包含外部网盘分发链接；安装包与站点资源由应用内分发渠道提供。
 
 - 当前版本：**v1.4.1**
 - 支持 Windows 10 / 11 桌面端

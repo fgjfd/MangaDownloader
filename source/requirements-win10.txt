@@ -1,0 +1,3 @@
+# Win10/11 原生 WebView2 窗口（pywebview）；未安装或缺少 WebView2 时程序自动回退 Edge/Chrome --app 窗口
+-r requirements.txt
+pywebview>=5.0; python_version >= "3.10"
