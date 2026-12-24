@@ -1,33 +1,5 @@
 # -*- coding: utf-8 -*-
-# 登录要求：无需登录
-# Cookie 支持：支持，用户可在诊断页填写 Cookie
-# 登录说明：免登录可搜索/阅读；可选填 Cookie 以访问需要登录的内容
-"""
-漫蛙1（永久地址 mwmw.cc）爬虫
-
-新漫蛙站点（mwmw.cc 系列镜像域名，后端同源）纯 requests 实现（无需浏览器）：
-
-站点结构（2026-08 探查确认）：
-- 入口域名（mwmw.cc/manwalu.cc）是线路检测跳转页（内嵌 base64 候选镜像数组 + /check 探测），
-  本爬虫内置可用镜像列表，API 请求逐个尝试，自动切换可用线路
-- 搜索:  GET /api/search?keyword={kw} → {code, data:{list:[{id,title,author,cover,url,...}]}}
-- 章节列表: GET /api/comic/{comicId}/chapters → {code, data:{list:[{id,cid,sortId,title,picCount,...}]}}
-  列表按 sortId 升序（旧→新），title 即真实章节名
-- 章节图片: GET /api/comic/image/{cid}?page={n}&page_size=100&image_source={源}
-  → {code, data:{images:[{url}], pagination:{total,total_pages}}}
-  images[].url 是明文 CDN URL（如 https://tu.mwzu.cc/en_images/202607/43/0/xxx.webp）
-- 图片加密: CDN 返回字节为密文，但解密算法已逆向（chapter.js 内联逻辑）：
-  [iv 16字节][AES-256-CBC 密文]，PKCS7 padding
-  密钥 key = UTF-8 编码 '0B6666A0-BB59-1381-B746-a0E4C9AC' 的前 32 字节
-  解密验证：明文前 12 字节 = 52494646...57454250（RIFF..WEBP）
-- 防盗链: 图片 CDN 需带 Referer（CONFIG['image_referer']）
-- 分页: 章节图片超过 page_size(100) 时分页拉取，直到 total 张
-
-访问策略：
-- 直连优先，失败回退系统代理（站点 WAF 可能拉黑代理出口 IP）
-- Cookie 非必需（REQUIRES_LOGIN=False），VIP 章节需登录（SUPPORTS_COOKIE_INPUT 保留
-  接口，登录后 Cookie 随请求头附加，可解锁会员内容）
-"""
+"""站点数据采集插件。"""
 import time
 import threading
 from urllib.parse import quote, urlsplit, unquote
@@ -47,10 +19,8 @@ try:
 except ImportError:
     _HAS_CRYPTO = False
 
-# 站点登录标注：REQUIRES_LOGIN=False；SUPPORTS_COOKIE_INPUT=True；免登录搜索与阅读；受限内容可选填 Cookie
-
 class Manwa1Crawler(SitePlugin):
-    """漫蛙1爬虫 (https://mwmw.cc/)"""
+    """站点插件实现。"""
 
     # ========== 元数据 ==========
     SITE_NAME = '漫蛙1'
@@ -81,11 +51,8 @@ class Manwa1Crawler(SitePlugin):
     CATEGORY_CONFIG = {'mode': 'http', 'link_contains': ['/comic/'], 'exclude_contains': ['/comic/image/'], 'scroll_times': 1}
     REQUIRES_LOGIN = False
     SUPPORTS_COOKIE_INPUT = True
-    # 登录说明：免登录搜索与阅读；受限内容可选填 Cookie
-    LOGIN_NOTE = "免登录搜索与阅读；受限内容可选填 Cookie"
-    # 纯requests实现（API明文URL + Python解密），无需浏览器
+    LOGIN_NOTE = "无需登录搜索与阅读；可选填 Cookie"
     NEEDS_BROWSER = False
-    # 登录非必需，但Cookie可解锁VIP章节，支持 Cookie 输入
     HEALTH_PROBE_KEYWORD = '斗破'
     HOME_MODE = 'search_only'
 
@@ -102,7 +69,7 @@ class Manwa1Crawler(SitePlugin):
         'chapter_group_size': None,
         # 图片CDN防盗链：下载时自动带Referer
         'image_referer': 'https://www.manwacx.cc/',
-        # 图片解密配置（downloader 自动执行：下载字节 → AES-256-CBC 解密 → 转JPEG → 保存）
+        # 图片读取配置
         'decrypt': {
             'mode': 'aes_cbc',
             'key_utf8': '0B6666A0-BB59-1381-B746-a0E4C9AC',
@@ -126,7 +93,7 @@ class Manwa1Crawler(SitePlugin):
         'https://mwtusan.cc',
     ]
 
-    # 可用API线路（mwmw.cc/manwalu.cc 为跳转页，API 请求需落到真实内容域名）
+    # 可用 API 线路
     API_BASES = ['https://www.manwacx.cc']
 
     def __init__(self, crawler):
@@ -143,19 +110,14 @@ class Manwa1Crawler(SitePlugin):
     # ========== 内部工具 ==========
 
     def get_decryptor(self):
-        """返回图片解密函数 data(bytes) -> bytes（AES-256-CBC + 转JPEG）
-
-        加密协议：文件结构 [iv 16字节][AES-CBC 密文]，PKCS7 padding
-        密钥：UTF-8 编码 '0B6666A0-BB59-1381-B746-a0E4C9AC' 前 32 字节
-        明文格式为 webp，统一转 JPEG（与封面一致，兼容所有阅读器）
-        """
+        """返回图片解码函数。"""
         key = '0B6666A0-BB59-1381-B746-a0E4C9AC'.encode('utf-8')[:32]
 
         def decrypt(data):
             if not _HAS_CRYPTO:
-                raise RuntimeError('缺少 pycryptodome，无法解密图片，请 pip install pycryptodome')
+                raise RuntimeError('缺少依赖，请执行 pip install pycryptodome')
             if data[:4] == b'RIFF' or data[:3] == b'\xff\xd8' or data[:8] == b'\x89PNG':
-                plain = data  # 已是明文图片
+                plain = data
             else:
                 iv = data[:16]
                 ciphertext = data[16:]
@@ -194,7 +156,7 @@ class Manwa1Crawler(SitePlugin):
                     timeout=8, proxies=self._proxies())
                 if resp.status_code == 200 and resp.text.strip().startswith('{'):
                     self._api_base = base
-                    print(f"漫蛙 API 线路可用: {base}")
+                    print("API 线路可用: {}".format(base))
                     return base
             except Exception:
                 continue
@@ -413,7 +375,7 @@ class Manwa1Crawler(SitePlugin):
         return 0
 
     def get_chapter_image_urls(self, cid, total_hint=None):
-        """按 cid 分页拉取章节全部图片URL（明文URL，下载时解密）"""
+        """按章节标识分页获取图片列表。"""
         urls = []
         try:
             page = 1
@@ -519,7 +481,7 @@ class Manwa1Crawler(SitePlugin):
     # ========== 可选重写 ==========
 
     def get_cover_image(self, target_comic_tab):
-        """封面URL（明文，下载时由 downloader 解密）"""
+        """返回封面地址。"""
         if self._comic_info:
             return self._comic_info.get('cover_url') or None
         return None
