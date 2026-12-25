@@ -86,15 +86,16 @@ def _cover_from_node(node: Any, base_url: str, config: Dict[str, Any]) -> str:
             if value:
                 values.append(value)
         style = element.get("style", "") if hasattr(element, "get") else ""
-        match = re.search(r"url\(['\"]?([^)'\"]+)", style or "")
-        if match and not match.group(1).strip().lower().startswith("data:"):
-            values.insert(0, match.group(1))
+        for match in re.finditer(r"url\(['\"]?([^)'\"]+)", style or ""):
+            value = match.group(1).strip()
+            if value and not value.lower().startswith("data:"):
+                values.insert(0, value)
         return values
 
     # The card anchor itself may be lazy-loaded via data-original / background-image.
     direct_values = extract_from_attrs(node)
     try:
-        candidates.extend(node.xpath(".//*[@data-src or @data-original or @data-lazy-src or @data-bg or @data-cover or @data-image or contains(@class,'lazy')]"))
+        candidates.extend(node.xpath(".//*[@data-src or @data-original or @data-lazy-src or @data-bg or @data-cover or @data-image or @role='img' or contains(@class,'lazy') or contains(@style,'url(')]"))
     except Exception:
         pass
     try:

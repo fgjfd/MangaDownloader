@@ -193,6 +193,8 @@ def _decrypt_content(content, options=None, url=None):
     if not decryptor:
         return content
     try:
+        if isinstance(decryptor, dict):
+            decryptor = build_render_decryptor(decryptor)
         decrypted = decrypt_bytes(content, decryptor)
         if decrypted and len(decrypted) > 0:
             return decrypted

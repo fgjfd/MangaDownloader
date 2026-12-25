@@ -189,10 +189,11 @@ class SitePlugin:
         referer = config.get("image_referer") or self.CONFIG.get("image_referer") or self.SITE_URL
         image_decrypt = config.get("decrypt") or self.CONFIG.get("decrypt")
         items = []
+        encode_item_ref = getattr(self, "_ref_for_url", encode_ref)
         for card in cards:
             cover_url = card.get("cover_url") or ""
             items.append(HomeItem(
-                title=card["title"], comic_ref=encode_ref(card["url"]), detail_url=card["url"],
+                title=card["title"], comic_ref=encode_item_ref(card["url"]), detail_url=card["url"],
                 cover=ImageRef(url=cover_url, referer=referer, decrypt=image_decrypt) if cover_url else None,
                 cover_url=cover_url,
                 source_urls={"category_url": url, "detail_url": card["url"], "cover_url": cover_url},

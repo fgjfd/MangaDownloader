@@ -107,7 +107,11 @@ class DownloadRunner:
     def _options(self, job, settings, plugin):
         config = getattr(plugin, "CONFIG", {}) or {}
         decrypt = config.get("decrypt")
-        return RenderOptions(image_referer=config.get("image_referer"), decrypt=decrypt,
+        decryptor = None
+        if decrypt:
+            from server.decrypt import build_decryptor
+            decryptor = build_decryptor(decrypt, plugin=plugin)
+        return RenderOptions(image_referer=config.get("image_referer"), decrypt=decryptor,
                              image_ext=(decrypt or {}).get("ext", "jpg"),
                              name_padding=int(settings.get("name_padding", settings.get("image_name_padding", 0))),
                              chapter_folder_naming=settings.get("chapter_folder_naming", "number"),
