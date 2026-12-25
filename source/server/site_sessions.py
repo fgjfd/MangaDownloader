@@ -314,7 +314,8 @@ class SiteSessionManager:
 
     def _paths(self) -> Tuple[str, str]:
         settings = self._settings()
-        browser_path = settings.get("browser_path") or BROWSER_PATHS[settings.get("browser_type", "edge")]
+        from server.browser_status import resolve_browser_path
+        browser_path = resolve_browser_path(settings) or settings.get("browser_path") or BROWSER_PATHS[settings.get("browser_type", "edge")]
         cookies_dir = paths.cookies_dir(settings)
         return str(browser_path), str(cookies_dir)
 
@@ -394,17 +395,34 @@ class SiteSessionManager:
             method = getattr(plugin, method_name)
             return method(*args, **kwargs)
 
+        def describe_args() -> str:
+            parts = []
+            for value in args:
+                if isinstance(value, (str, int, float, bool)) or value is None:
+                    parts.append(repr(value)[:120])
+                elif isinstance(value, (list, tuple)):
+                    parts.append("%s(len=%d)" % (type(value).__name__, len(value)))
+                elif hasattr(value, "title"):
+                    parts.append("%s(title=%s)" % (type(value).__name__, str(getattr(value, "title", ""))[:80]))
+                else:
+                    parts.append(type(value).__name__)
+            return ", ".join(parts)
+
         try:
             return session.submit(invoke, timeout=timeout)
         except SiteError as exc:
             if exc.code == "TIMEOUT":
+                detail = describe_args()
                 self.reset(site_id)
+                raise SiteError("TIMEOUT", "site call exceeded %.3f seconds (site=%s, method=%s, args=%s)" % (
+                    float(timeout), site_id, method_name, detail or "none")) from exc
             raise
         except (BrowseError, AuthRequiredError):
             raise
         except Exception as exc:
             self.reset(site_id)
-            raise SiteError("PLUGIN_ERROR", "%s: %s" % (type(exc).__name__, exc)) from exc
+            raise SiteError("PLUGIN_ERROR", "site=%s method=%s: %s: %s" % (
+                site_id, method_name, type(exc).__name__, exc)) from exc
 
     def _close_session(self, site_id: str) -> None:
         session = self.sessions.pop(site_id, None)

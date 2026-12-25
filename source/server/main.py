@@ -15,6 +15,7 @@ from aiohttp import web
 
 from server import paths
 from server.api import create_app
+from server.browser_pool import DownloadBrowserPool
 from server.catalog_store import CatalogStore
 from server.config_store import ConfigStore
 from server.download_runner import DownloadRunner
@@ -58,6 +59,9 @@ class AppRuntime:
         self.catalog_store = CatalogStore(root=paths.catalog_dir(data_dir))
         self.speed_store = SiteSpeedStore(self.data_dir / "site_speeds.json")
         self.event_hub = EventHub()
+        max_jobs = int(self.config_store.load().get("max_concurrent_jobs", 2) or 2)
+        self.browser_pool = DownloadBrowserPool(max_browsers=8)
+        self._browser_warm_started = False
         self.session_manager = SiteSessionManager(sites_dir=str(self.sites_dir), registry=self.registry,
                                                   settings_provider=self.config_store.load)
         original_cookie_status = self.session_manager.get_cookie_status
@@ -76,8 +80,7 @@ class AppRuntime:
         )
         self.download_runner = DownloadRunner(session_manager=self.session_manager, registry=self.registry,
                                               catalog_store=self.catalog_store, image_service=self.image_service,
-                                              settings_provider=self.config_store.load)
-        max_jobs = int(self.config_store.load().get("max_concurrent_jobs", 2) or 2)
+                                              settings_provider=self.config_store.load, browser_pool=self.browser_pool)
         self.job_manager = JobManager(event_hub=self.event_hub, runner=self.download_runner,
                                       max_concurrent_jobs=max_jobs,
                                       settings_provider=self.config_store.load,
@@ -192,6 +195,46 @@ class AppRuntime:
             self._watcher_thread.start()
         return self
 
+    def prewarm_browsers(self):
+        """Warm headless browser instances for browser-render download sites in background."""
+        if self._browser_warm_started:
+            return
+        self._browser_warm_started = True
+
+        def work():
+            try:
+                from server.browser_status import resolve_browser
+                settings = self.config_store.load()
+                resolved = resolve_browser(settings)
+                browser_path = resolved.get("resolved_path")
+                if not browser_path:
+                    return
+                cookies_dir = str(paths.cookies_dir(settings))
+                names = []
+                for info in self.registry.get_all_infos():
+                    try:
+                        cls = self.registry.get_class(info.site_id)
+                    except (KeyError, ValueError):
+                        continue
+                    config = getattr(cls, "CONFIG", {}) or {}
+                    if (config.get("browser_render") or config.get("render_mode") == "blob_hook") and getattr(cls, "SITE_NAME", None):
+                        names.append(str(cls.SITE_NAME))
+                if not names:
+                    return
+                max_browsers = getattr(self.browser_pool, "_max_browsers", 2)
+                max_jobs = int(settings.get("max_concurrent_jobs", 2) or 2)
+                warm_target = min(2, max_browsers, max(1, max_jobs))
+                for index, name in enumerate(names[:max_browsers]):
+                    count = warm_target if index == 0 else 1
+                    created = self.browser_pool.warmup(name, browser_path, cookies_dir, count=count)
+                    warm_target -= created
+                    if warm_target <= 0:
+                        break
+            except Exception as exc:
+                LOGGER.warning("后台浏览器预热失败: %s", exc)
+
+        threading.Thread(target=work, name="comic-browser-warm", daemon=True).start()
+
     def _scan_sites_signature(self):
         try:
             entries = sorted(self.sites_dir.glob("*_crawler.py"))
@@ -229,6 +272,7 @@ class AppRuntime:
             await self.runner.cleanup()
         self.session_manager.shutdown()
         self.job_manager.shutdown()
+        self.browser_pool.shutdown()
 
     def stop(self):
         self._watcher_stop.set()
@@ -241,6 +285,7 @@ class AppRuntime:
                 self._stopped = True
                 self.session_manager.shutdown()
                 self.job_manager.shutdown()
+                self.browser_pool.shutdown()
                 return
             self._stopped = True
         if threading.current_thread() is thread:
@@ -321,6 +366,7 @@ def main(argv=None):  # noqa: BROAD_EXCEPT_OK
                          no_idle_cleanup=args.no_idle_cleanup)
     try:
         runtime.start()
+        runtime.prewarm_browsers()
         if args.host == "server":
             print("LOCAL_URL=" + runtime.local_url, flush=True)
             print("TOKEN=" + runtime.token, flush=True)

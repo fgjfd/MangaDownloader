@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 import winreg
 
 from server.decrypt import build_decryptor as build_render_decryptor, decrypt_bytes
-from server.plugin_support.files import atomic_write_bytes
+from server.plugin_support.files import atomic_write_bytes, safe_path_component
 from server.render_options import RenderOptions
 
 
@@ -360,7 +360,7 @@ def download_chapters_via_browser(site_crawler, all_chapters_data, comic_name, b
 
     render_mode = getattr(site_crawler, 'CONFIG', {}).get('render_mode', 'canvas')
 
-    main_folder = os.path.join(base_path, comic_name)
+    main_folder = os.path.join(base_path, safe_path_component(comic_name))
     if not os.path.exists(main_folder):
         os.makedirs(main_folder)
 
@@ -600,90 +600,137 @@ def _ensure_tab_foreground(chapter_tab):
         pass
 
 
-def _assign_blob_pages(blobs, page_blob_marks):
-    """把捕获列表中的每个blob归属到页码（按捕获索引与页码区间映射）
-
-    page_blob_marks: [(page, blob_count_after_this_page), ...]，count单调递增。
-    blob在捕获列表中的索引i属于页码p = 第一个满足 i < count 的页码。
-    返回新的blob列表，每个blob带 '_page' 与 '_cap_idx'（捕获列表原始序号，
-    用于页内保持捕获顺序）；无marks时保持原样（_page=0, _cap_idx=0）。
-    """
-    if not page_blob_marks:
-        return blobs
+def _order_captured_blobs(blobs):
+    """按全局捕获顺序整理 blob（捕获顺序仅作为无法读取画面顺序时的兜底）。"""
     result = []
-    for i, b in enumerate(blobs):
-        page = 0
-        for p, c in page_blob_marks:
-            if i < c:
-                page = p
-                break
-        nb = dict(b)
-        nb['_page'] = page
-        nb['_cap_idx'] = i
-        result.append(nb)
+    for index, blob in enumerate(blobs):
+        item = dict(blob)
+        item['_cap_idx'] = index
+        result.append(item)
+    result.sort(key=lambda item: item['_cap_idx'])
     return result
 
 
-def _blob_x_meaningful(blobs):
-    """判断同页内canvas.x是否可区分左右页（跨度>50px才算有意义）。
+def _blob_visible_snapshot(chapter_tab):
+    """返回 (按阅读顺序排列的可见blob URL列表, 可见但尚未记录绘制源的画布数)。
 
-    B站双页阅读器实测：canvas为单元素固定位置（querySelector取到第一个canvas），
-    所有blob的x几乎相同（~53.4），此时x无区分度，应回退捕获顺序；
-    仅当某页内x跨度足够大（真·宽画布左右页）才用x排序。
+    双页阅读器：.primary-image 是当前跨页先读页（从左向右时在左、从右向左时在右），
+    .secondary-image 是后读页，因此优先按 primary→secondary 取；其余画布
+    （单页/长条）按 x 再 y 升序兜底。
     """
-    page_xs = {}
-    for b in blobs:
-        p = b.get('_page', 0)
-        cv = b.get('canvas') or {}
-        if p > 0 and cv.get('x') is not None:
-            page_xs.setdefault(p, []).append(cv['x'])
-    return any((max(xs) - min(xs)) > 50 for xs in page_xs.values() if len(xs) >= 2)
+    try:
+        state = chapter_tab.run_js("""
+        function isVisible(c) {
+            var r = c.getBoundingClientRect();
+            if (r.width <= 1 || r.height <= 1) return false;
+            var st = window.getComputedStyle(c);
+            return st.display !== 'none' && st.visibility !== 'hidden';
+        }
+        var chosen = [];
+        var pending = 0;
+        var sels = ['.view-container.primary-image canvas', '.view-container.secondary-image canvas'];
+        for (var s = 0; s < sels.length; s++) {
+            var nodes = document.querySelectorAll(sels[s]);
+            for (var i = 0; i < nodes.length; i++) {
+                var c = nodes[i];
+                if (!isVisible(c)) continue;
+                if (c.__lastBlobUrl) {
+                    if (chosen.indexOf(c) < 0) chosen.push(c);
+                } else if (chosen.indexOf(c) < 0) {
+                    chosen.push(c);
+                }
+            }
+        }
+        var rest = [];
+        var cs = document.querySelectorAll('canvas');
+        for (var j = 0; j < cs.length; j++) {
+            var c2 = cs[j];
+            if (!isVisible(c2) || chosen.indexOf(c2) >= 0) continue;
+            var r2 = c2.getBoundingClientRect();
+            rest.push([r2.x, r2.y, c2]);
+        }
+        rest.sort(function(a, b) { return (a[0] - b[0]) || (a[1] - b[1]); });
+        for (var k = 0; k < rest.length; k++) chosen.push(rest[k][2]);
+        var out = [];
+        for (var m = 0; m < chosen.length; m++) {
+            var u = chosen[m].__lastBlobUrl;
+            if (u) {
+                if (out.indexOf(u) < 0) out.push(u);
+            } else {
+                pending += 1;
+            }
+        }
+        return {urls: out, pending: pending};
+        """)
+    except Exception:
+        return [], 0
+    if not isinstance(state, dict):
+        return [], 0
+    urls = state.get('urls')
+    if not isinstance(urls, list):
+        urls = []
+    try:
+        pending = int(state.get('pending') or 0)
+    except (TypeError, ValueError):
+        pending = 0
+    return [str(u) for u in urls], pending
 
 
-def _blob_sort_key(b, double_page, use_x):
-    """排序键：双页且x可区分时按(页码, canvas.x从大到小)排（右页在前）；
-    双页但x无区分度时按(页码, 捕获顺序)排（阅读器绘制顺序=阅读顺序）；
-    单页保持捕获时间at顺序（与旧行为一致，防回归）。
-    返回统一三元组，避免tuple/int混排。"""
-    if double_page:
-        page = b.get('_page', 0)
-        if use_x:
-            canvas = b.get('canvas') or {}
-            x = canvas.get('x')
-            if x is not None:
-                return (page, 0, -x)          # 有canvas：同页按x从大到小（右页在前）
-            return (page, 1, b.get('_cap_idx', 0))  # 无canvas：页内按捕获顺序
-        # 双页但x无区分度：按页码分组，页内保持捕获顺序
-        return (page, b.get('_cap_idx', 0))
-    # 单页：忽略页码，纯at顺序（与旧行为完全一致）
-    return (0, 0, b.get('at') or 0)
+def _blob_read_visible_order(chapter_tab):
+    """读取当前画面所有可见canvas最后绘制的blob URL，按实际阅读顺序排序。"""
+    return _blob_visible_snapshot(chapter_tab)[0]
 
 
-def _detect_double_page(blobs, total_pages):
-    """方向/双页启发式：解码张数≈2×页码总数，且同页存在多个带canvas位置的blob
-    → 判定为双页从右往左阅读器。否则单页，保持at顺序。"""
-    if total_pages <= 0 or len(blobs) < 2 * total_pages - 1:
-        return False
-    page_counts = {}
-    has_canvas = False
-    for b in blobs:
-        p = b.get('_page', 0)
-        if p > 0:
-            page_counts[p] = page_counts.get(p, 0) + 1
-        if (b.get('canvas') or {}).get('x') is not None:
-            has_canvas = True
-    if not has_canvas:
-        return False
-    return any(c >= 2 for c in page_counts.values())
+def _blob_wait_visible_order(chapter_tab, previous=None, timeout=4.0, stable=0.6):
+    """等待可见画面稳定为新的一组blob，且所有可见画布都已完成绘制。
+
+    翻页/首屏加载时画布会先画出一张再补齐第二张；不能只等非空结果或固定短延时，
+    需同时满足 pending==0、结果与上一页不同并连续stable秒保持稳定。
+    """
+    deadline = time.time() + timeout
+    last = []
+    since = 0.0
+    while time.time() < deadline:
+        urls, pending = _blob_visible_snapshot(chapter_tab)
+        if pending == 0 and urls and (previous is None or urls != previous):
+            if urls == last:
+                if time.time() - since >= stable:
+                    return urls
+            else:
+                last = urls
+                since = time.time()
+        else:
+            last = []
+            since = 0.0
+        time.sleep(0.15)
+    return last
+
+
+def _append_blob_order(ordered_urls, urls):
+    for url in urls or []:
+        if url not in ordered_urls:
+            ordered_urls.append(url)
+
+
+def _order_blobs_by_canvas(blobs, ordered_urls):
+    """按翻页时记录的可见画面顺序排列blob；未出现在画面中的blob按捕获顺序补后。"""
+    mapped = []
+    seen = set()
+    by_url = {b.get('url'): b for b in blobs if b.get('url')}
+    for url in ordered_urls or []:
+        blob = by_url.get(url)
+        if blob is not None and url not in seen:
+            seen.add(url)
+            mapped.append(blob)
+    rest = [b for b in blobs if b.get('url') not in seen]
+    return mapped + _order_captured_blobs(rest)
 
 
 def _blob_extract_and_save(chapter_tab, folder_name, chapter_num, cfg, total_pages,
-                           progress_callback=None, page_blob_marks=None, options=None):
-    """提取已捕获的blob并保存，内容MD5去重（双缓冲/预加载会产生重复）
+                           progress_callback=None, options=None, ordered_urls=None):
+    """提取已捕获的blob并保存，内容MD5去重（预加载会产生重复候选）
 
-    page_blob_marks: 翻页循环记录的[(页码, 捕获blob数)]，用于把每个blob归属到页码，
-    从而在双页/从右往左阅读器下按"页码+画布内左右位置"重建阅读顺序；
-    单页场景回退为按捕获时间at排序（与旧行为一致）。
+    ordered_urls: 翻页遍历时按画面位置记录的可见blob顺序；未提供时回退捕获顺序。
 
     Returns:
         (failed, saved_count): 缺失页的失败列表、实际保存张数
@@ -703,15 +750,14 @@ def _blob_extract_and_save(chapter_tab, folder_name, chapter_num, cfg, total_pag
             seen_urls.add(b['url'])
             uniq.append(b)
 
-    # 归属页码 + 方向判断 + 排序：
-    # 双页从右往左日漫按(页码, -canvas.x)排（右页在前）；x无区分度时页内保持捕获顺序；
-    # 单页保持at顺序防回归
-    uniq = _assign_blob_pages(uniq, page_blob_marks)
-    double_page = _detect_double_page(uniq, total_pages)
-    use_x = _blob_x_meaningful(uniq) if double_page else False
-    uniq.sort(key=lambda b: _blob_sort_key(b, double_page, use_x))
+    ordered_set = set(str(url) for url in (ordered_urls or []))
+    mapped_count = sum(1 for b in uniq if str(b.get('url')) in ordered_set)
+    if ordered_urls and mapped_count < len(uniq):
+        print(f"[章节{chapter_num}] 警告: {len(uniq) - mapped_count} 个blob未记录到实际画面，"
+              f"将按捕获顺序补后（画面已记录 {mapped_count} 个）")
+    uniq = _order_blobs_by_canvas(uniq, ordered_urls)
     print(f"[章节{chapter_num}] 捕获大blob {len(uniq)} 个（总页数 {total_pages}，"
-          f"双页{'是' if double_page else '否'}），开始提取...")
+          f"画面顺序 {len(ordered_urls or [])} 个），开始提取...")
 
     saved_md5 = set()
     idx = 0
@@ -855,9 +901,11 @@ def _browser_process_chapter_blob(site_crawler, chapter_data, main_folder,
                 cur, total = _blob_get_page_info(chapter_tab, page_info_js)
                 stuck = stuck + 1 if cur == prev else 0
 
-            # 记录起始页码的blob区间（第1页），供提取时把blob归属到页码
-            n0 = chapter_tab.run_js('return (window.__captured_blobs || []).length') or 0
-            page_blob_marks = [(cur, n0)]
+            # 记录当前画面顺序（按画布实际位置排序，避免并行预加载导致捕获顺序错乱）
+            ordered_urls = []
+            last_visible = _blob_wait_visible_order(chapter_tab, None, 4.0)
+            if last_visible:
+                _append_blob_order(ordered_urls, last_visible)
 
             # 前翻遍历到末页，触发所有页面解密
             # 停滞超过max_stuck次后切换兜底翻页方式并在停滞点持续等待（下一页可能仍在解密），
@@ -888,9 +936,10 @@ def _browser_process_chapter_blob(site_crawler, chapter_data, main_folder,
                 else:
                     stuck = 0
                     stuck_waited = 0.0
-                    # 页码变化后记录该页码对应的blob区间（供提取时归属页码）
-                    n = chapter_tab.run_js('return (window.__captured_blobs || []).length') or 0
-                    page_blob_marks.append((cur, n))
+                    vis = _blob_wait_visible_order(chapter_tab, last_visible or None, 3.0)
+                    if vis:
+                        _append_blob_order(ordered_urls, vis)
+                        last_visible = vis
 
             # 到底后尾部页面可能仍在异步解码：停在底部持续等待，
             # 直到去重大blob数达到总页数才提前退出，否则等满tail_wait秒
@@ -918,7 +967,7 @@ def _browser_process_chapter_blob(site_crawler, chapter_data, main_folder,
             traversal_done = cur >= total
             failed, saved_count = _blob_extract_and_save(
                 chapter_tab, folder_name, chapter_num, cfg, total, progress_callback,
-                page_blob_marks)
+                ordered_urls=ordered_urls)
 
             if not failed:
                 break
@@ -969,7 +1018,7 @@ def download_cover_via_browser(target_comic_tab, site_crawler, comic_name, base_
             print("封面浏览器提取失败")
             return False
 
-        folder_name = os.path.join(base_path, comic_name, "0")
+        folder_name = os.path.join(base_path, safe_path_component(comic_name), "0")
         if not os.path.exists(folder_name):
             os.makedirs(folder_name)
         file_path = os.path.join(folder_name, "cover.jpg")
@@ -1379,7 +1428,7 @@ def save_image_urls_to_json(all_chapters_data, comic_name, base_path=None, optio
     if base_path is None:
         base_path = os.getcwd()
     
-    main_folder = os.path.join(base_path, comic_name)
+    main_folder = os.path.join(base_path, safe_path_component(comic_name))
     
     url_mapping = {
         "comic_name": comic_name,
@@ -1442,7 +1491,7 @@ async def download_all_chapters(all_chapters_data, comic_name, base_path=None, s
     if base_path is None:
         base_path = os.getcwd()
 
-    main_folder = os.path.join(base_path, comic_name)
+    main_folder = os.path.join(base_path, safe_path_component(comic_name))
     if not os.path.exists(main_folder):
         os.makedirs(main_folder)
     
@@ -1559,11 +1608,12 @@ def save_failed_json(failed_list, comic_name, base_path=None, site_name=None, re
     if base_path is None:
         base_path = os.getcwd()
     
-    # 如果base_path已经以comic_name结尾，则不再拼接
-    if base_path.endswith(comic_name) or base_path.endswith(comic_name + os.sep):
+    # 如果base_path已经以清洗后的漫画名结尾，则不再拼接
+    safe_name = safe_path_component(comic_name)
+    if base_path.endswith(safe_name) or base_path.endswith(safe_name + os.sep):
         main_folder = base_path
     else:
-        main_folder = os.path.join(base_path, comic_name)
+        main_folder = os.path.join(base_path, safe_name)
     
     # 确保文件夹存在
     os.makedirs(main_folder, exist_ok=True)
@@ -1847,7 +1897,7 @@ async def download_cover_image(url, comic_name, base_path=None, options=None):
     if base_path is None:
         base_path = os.getcwd()
 
-    main_folder = os.path.join(base_path, comic_name)
+    main_folder = os.path.join(base_path, safe_path_component(comic_name))
     folder_name = os.path.join(main_folder, "0")
 
     if not os.path.exists(folder_name):

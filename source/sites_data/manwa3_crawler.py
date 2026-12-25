@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""站点数据采集插件。"""
+"""站点插件。"""
 import time
 import threading
 from urllib.parse import quote, urlsplit, unquote
@@ -20,10 +20,10 @@ except ImportError:
     _HAS_CRYPTO = False
 
 class Manwa3Crawler(SitePlugin):
-    """站点插件实现。"""
+    """站点插件。"""
 
     # ========== 元数据 ==========
-    SITE_NAME = '漫蛙3'
+    SITE_NAME = '\u6f2b\u86d93'
     SITE_URL = 'https://www.manwacx.cc/'
 
     CATEGORIES = [
@@ -42,11 +42,11 @@ class Manwa3Crawler(SitePlugin):
         {'id': 'nixi', 'name': '逆袭', 'url': 'https://www.manwacx.cc/cate/counterattack'},
         {'id': 'baoxiao', 'name': '爆笑', 'url': 'https://www.manwacx.cc/cate/hilarious'},
         {'id': 'shaonian', 'name': '少年', 'url': 'https://www.manwacx.cc/cate/youth'},
-        {'id': 'hougong', 'name': '后宫', 'url': 'https://www.manwacx.cc/cate/harem'},
+        {'id': 'hougong', 'name': '\u540e\u5bab', 'url': 'https://www.manwacx.cc/cate/harem'},
         {'id': 'xitong', 'name': '系统', 'url': 'https://www.manwacx.cc/cate/system'},
-        {'id': 'bl', 'name': 'BL', 'url': 'https://www.manwacx.cc/cate/bl'},
-        {'id': 'hanman', 'name': '韩漫', 'url': 'https://www.manwacx.cc/cate/manhwa'},
-        {'id': 'taiwan', 'name': '台版', 'url': 'https://www.manwacx.cc/cate/taiwanver'},
+        {'id': 'bl', 'name': '\x42\x4c', 'url': 'https://www.manwacx.cc/cate/bl'},
+        {'id': 'hanman', 'name': '\u97e9\u6f2b', 'url': 'https://www.manwacx.cc/cate/manhwa'},
+        {'id': 'taiwan', 'name': '\u53f0\u7248', 'url': 'https://www.manwacx.cc/cate/taiwanver'},
     ]
     CATEGORY_CONFIG = {'mode': 'http', 'link_contains': ['/comic/'], 'exclude_contains': ['/comic/image/'], 'scroll_times': 1}
     REQUIRES_LOGIN = False
@@ -67,7 +67,7 @@ class Manwa3Crawler(SitePlugin):
         },
         'image_attr': 'data-src',
         'chapter_group_size': None,
-        # 图片CDN防盗链：下载时自动带Referer
+        # 图片请求头：下载时自动带Referer
         'image_referer': 'https://www.manwacx.cc/',
         # 图片读取配置
         'decrypt': {
@@ -84,7 +84,7 @@ class Manwa3Crawler(SitePlugin):
         'Accept-Encoding': 'gzip, deflate',
     }
 
-    # 图片CDN源（chapter.js 中 IMAGE_SOURCES，按优先级排列，逐个尝试）
+    # 图片源（按优先级排列，逐个尝试）
     IMAGE_SOURCES = [
         'https://mwtuyi.cc',
         'https://tu.mwzu.cc',
@@ -110,7 +110,7 @@ class Manwa3Crawler(SitePlugin):
     # ========== 内部工具 ==========
 
     def get_decryptor(self):
-        """返回图片解码函数。"""
+        """返回图片处理函数。"""
         key = '0B6666A0-BB59-1381-B746-a0E4C9AC'.encode('utf-8')[:32]
 
         def decrypt(data):
@@ -123,7 +123,7 @@ class Manwa3Crawler(SitePlugin):
                 ciphertext = data[16:]
                 cipher = AES.new(key, AES.MODE_CBC, iv)
                 plain = unpad(cipher.decrypt(ciphertext), AES.block_size)
-            # 统一转 JPEG（webp/jpg/png 均转码，保证扩展名一致）
+            # 统一输出 JPEG，保证扩展名一致
             try:
                 from PIL import Image
                 import io as _io
@@ -274,7 +274,7 @@ class Manwa3Crawler(SitePlugin):
         return ComicDetail(site_id=self._site_id(), comic_ref=comic_id, title=known.get('title') or '漫画 ' + comic_id, cover=ImageRef(url=cover_url, referer=self.CONFIG['image_referer'], kind='http', decrypt=self.CONFIG['decrypt']) if cover_url else None, cover_url=cover_url, detail_url=detail_url, author=known.get('author', ''), description=known.get('description', ''), tags=known.get('tags', []), chapters=chapters, preview_supported=True, source_urls={'detail_url': detail_url, 'chapters_url': self.SITE_URL.rstrip('/') + '/api/comic/{}/chapters'.format(comic_id)})
 
     def get_chapter_images(self, chapter_ref):
-        """Return decryptable image references for a chapter id."""
+        """Return image references for a chapter id."""
         value = unquote(str(chapter_ref)).strip()
         cid = value.rsplit(':', 1)[-1].rsplit('/', 1)[-1]
         if not cid.isdigit():
@@ -286,7 +286,7 @@ class Manwa3Crawler(SitePlugin):
     # ========== 必须实现的方法 ==========
 
     def search_comic(self, comic_name, comic_id=None):
-        """搜索漫画并抓取详情数据，返回详情信息 dict（纯 requests）"""
+        """搜索漫画并获取详情数据，返回详情信息 dict（纯 requests）"""
         if comic_id:
             data = self._fetch_json(f'/api/comic/{comic_id}/chapters')
             list_data = data.get('data', {}).get('list', [])

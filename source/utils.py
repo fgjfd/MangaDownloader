@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import zipfile
 
@@ -40,9 +41,15 @@ def zip_main_folder(comic_name, base_path=None):
     
     if base_path is None:
         base_path = os.getcwd()
-    
-    main_folder = os.path.join(base_path, comic_name)
-    zip_file = os.path.join(base_path, f"{comic_name}.zip")
+    comic_name = re.sub(r'[\\/:*?"<>|\r\n\t]', ' ', str(comic_name or ''))
+    comic_name = re.sub(r'\s+', ' ', comic_name).strip(' .')
+    if not comic_name or comic_name in ('.', '..'):
+        comic_name = 'comic'
+    base_root = os.path.abspath(base_path)
+    main_folder = os.path.abspath(os.path.join(base_root, comic_name))
+    zip_file = os.path.abspath(os.path.join(base_root, f"{comic_name}.zip"))
+    if os.path.commonpath([base_root, main_folder]) != base_root or os.path.commonpath([base_root, zip_file]) != base_root:
+        raise ValueError("invalid comic folder name")
     
     print(f"\n正在压缩文件夹: {main_folder}")
     

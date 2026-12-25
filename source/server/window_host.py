@@ -108,6 +108,10 @@ class BrowserAppHost:
 
     @staticmethod
     def _find_browser(config):
+        from server.browser_status import resolve_browser_path
+        resolved = resolve_browser_path(config)
+        if resolved and Path(resolved).is_file():
+            return str(resolved)
         configured = config.get("browser_path")
         if configured and Path(configured).is_file():
             return str(configured)

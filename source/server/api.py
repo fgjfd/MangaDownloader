@@ -26,8 +26,9 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from server import paths, updater
+from server.browser_status import resolve_browser
 from server.browse_engine import BrowseError
-from server.image_service import ImageError, error_status
+from server.image_service import ImageError, ensure_public_url, error_status
 from server.version import APP_VERSION
 from server.models import (ChapterImages, ComicDetail, ComicSummary, DownloadRequest,
                            HomeFeed, JobState, PageResult)
@@ -94,6 +95,20 @@ async def _maybe_await(value: Any) -> Any:
     if inspect.isawaitable(value):
         return await value
     return value
+
+
+async def _call_site(services: Any, site_id: str, method_name: str, *args: Any, **kwargs: Any) -> Any:
+    """Run a potentially blocking site-plugin call off the aiohttp event loop.
+
+    Site plugins perform synchronous network/browser IO and SiteSessionManager.call()
+    waits on a worker Future. Calling it directly in an async handler freezes every
+    other request (settings, diagnostics, other sites) until it finishes.
+    """
+    manager = _svc(services, "session_manager")
+    loop = asyncio.get_event_loop()
+    result = await loop.run_in_executor(
+        None, lambda: manager.call(site_id, method_name, *args, **kwargs))
+    return await _maybe_await(result)
 
 
 def _info(registry: Any, site_id: str) -> Any:
@@ -706,7 +721,7 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
                 data["has_more"] = bool(any(section.get("items") for section in data.get("sections", [])))
                 return web.json_response(data)
         try:
-            result = await _maybe_await(_svc(services, "session_manager").call(site_id, "get_home_feed", page, timeout=45))
+            result = await _call_site(services, site_id, "get_home_feed", page, timeout=45)
             feed = _model(result, HomeFeed)
             data = _attach_home(services, feed)
             data["site_id"] = site_id
@@ -740,7 +755,7 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
         query = request.query.get("q", "").strip()
         if not query:
             raise APIError(400, "INVALID_REQUEST", "q不能为空")
-        result = await _maybe_await(_svc(services, "session_manager").call(site_id, "search_comics", query, int(request.query.get("page", "1"))))
+        result = await _call_site(services, site_id, "search_comics", query, int(request.query.get("page", "1")))
         return web.json_response(_attach_page(services, _model(result, PageResult)))
 
     async def comic(request: web.Request) -> web.Response:
@@ -772,7 +787,7 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
             except (TypeError, ValueError, KeyError):
                 detail = None
         if detail is None:
-            detail = _model(await _maybe_await(_svc(services, "session_manager").call(site_id, "get_comic_detail", comic_ref)), ComicDetail)
+            detail = _model(await _call_site(services, site_id, "get_comic_detail", comic_ref), ComicDetail)
             if store is not None and hasattr(store, "save_comic"):
                 store.save_comic(comic_ref, detail)
         info = _info(_svc(services, "registry"), site_id)
@@ -800,14 +815,14 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
         cached = store.load_chapter(chapter_ref) if store else None
         detail_data = store.load_comic(comic_ref) if store else None
         if detail_data is None:
-            detail = _model(await _maybe_await(_svc(services, "session_manager").call(site_id, "get_comic_detail", comic_ref)), ComicDetail)
+            detail = _model(await _call_site(services, site_id, "get_comic_detail", comic_ref), ComicDetail)
             detail_data = detail.to_dict()
             if store:
                 store.save_comic(comic_ref, detail)
         if detail_data is not None and not any(item.get("chapter_ref") == chapter_ref for item in detail_data.get("chapters", [])):
             raise APIError(404, "NOT_FOUND", "章节不属于该漫画")
         if cached is None:
-            result = await _maybe_await(_svc(services, "session_manager").call(site_id, "get_chapter_images", chapter_ref, timeout=60))
+            result = await _call_site(services, site_id, "get_chapter_images", chapter_ref, timeout=60)
             images = _model(result, ChapterImages)
             if store:
                 store.save_chapter(chapter_ref, images)
@@ -835,7 +850,7 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
         store = _svc(services, "catalog_store")
         detail_data = store.load_comic(comic_ref) if store else None
         if detail_data is None:
-            detail = _model(await _maybe_await(_svc(services, "session_manager").call(site_id, "get_comic_detail", comic_ref)), ComicDetail)
+            detail = _model(await _call_site(services, site_id, "get_comic_detail", comic_ref), ComicDetail)
             detail_data = detail.to_dict()
             if store:
                 store.save_comic(comic_ref, detail)
@@ -878,11 +893,15 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
                 value = manager.cancel(job_id)
             elif action == "retry-failed":
                 value = manager.retry_failed(job_id)
+            elif action == "redownload":
+                if not hasattr(manager, "redownload"):
+                    raise APIError(501, "NOT_SUPPORTED", "当前任务管理器不支持重新下载")
+                value = manager.redownload(job_id)
             else:
                 raise APIError(404, "NOT_FOUND", "任务操作不存在")
         except (KeyError, ValueError) as exc:
             raise APIError(409, "CONFLICT", str(exc)) from exc
-        return web.json_response(_job_dict(value), status=202 if action == "retry-failed" else 200)
+        return web.json_response(_job_dict(value), status=202 if action in ("retry-failed", "redownload") else 200)
 
     async def clear_job_history(request: web.Request) -> web.Response:
         manager = _svc(services, "job_manager")
@@ -943,6 +962,7 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
                 "get_job": {"method": "GET", "path": "/api/jobs/{job_id}"},
                 "cancel_job": {"method": "POST", "path": "/api/jobs/{job_id}/cancel"},
                 "retry_failed_job": {"method": "POST", "path": "/api/jobs/{job_id}/retry-failed"},
+                "redownload_job": {"method": "POST", "path": "/api/jobs/{job_id}/redownload"},
                 "delete_job": {"method": "DELETE", "path": "/api/jobs/{job_id}"},
                 "open_job_log": {"method": "POST", "path": "/api/jobs/{job_id}/open-log"},
                 "read_job_log": {"method": "GET", "path": "/api/ai/jobs/{job_id}/log"},
@@ -989,8 +1009,8 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
                 cached_feed = None
             if isinstance(cached_feed, dict) and not _category_cache_stale(site_id, cached_feed):
                 return web.json_response(cached_feed)
-        result = await _maybe_await(_svc(services, "session_manager").call(
-            site_id, "get_category_feed", category_id, page, timeout=60))
+        result = await _call_site(
+            services, site_id, "get_category_feed", category_id, page, timeout=60)
         feed = _model(result, HomeFeed)
         data = _attach_home(services, feed)
         data["site_id"] = site_id
@@ -1026,13 +1046,12 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
 
     async def ai_browser_inspect(request: web.Request) -> web.Response:
         body = await _json_body(request)
-        url = str(body.get("url") or "").strip()
-        parsed = urlsplit(url)
-        host = (parsed.hostname or "").lower()
-        if parsed.scheme not in ("http", "https") or not host:
-            raise APIError(400, "INVALID_URL", "url 必须是 http/https 地址")
-        if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or host.startswith(("10.", "192.168.", "169.254.")):
-            raise APIError(400, "UNSAFE_URL", "不允许检查本地或私有网络地址")
+        raw_url = str(body.get("url") or "").strip()
+        try:
+            url = ensure_public_url(raw_url)
+        except ImageError as exc:
+            status = 400 if exc.code in ("UNSAFE_URL", "NOT_URL") else 400
+            raise APIError(status, exc.code, exc.message) from exc
         from server.browser_inspector import inspect_page
         loop = asyncio.get_event_loop()
         kwargs = {
@@ -1078,6 +1097,14 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
             except (AttributeError, TypeError, ValueError):
                 pass
         return web.json_response(saved)
+
+    async def browser_status(request: web.Request) -> web.Response:
+        store = _svc(services, "config_store")
+        try:
+            settings_value = store.load() if store else {}
+        except (OSError, ValueError):
+            settings_value = {}
+        return web.json_response(resolve_browser(settings_value))
 
     async def cookie(request: web.Request) -> web.Response:
         site_id = request.match_info["site_id"]
@@ -1458,6 +1485,7 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
     app.router.add_post("/api/jobs/{job_id}/{action}", job_action)
     app.router.add_get("/api/settings", settings)
     app.router.add_put("/api/settings", settings)
+    app.router.add_get("/api/browser/status", browser_status)
     app.router.add_post("/api/sites/{site_id}/cookie", cookie)
     app.router.add_delete("/api/sites/{site_id}/cookie", cookie)
     app.router.add_post("/api/sites/{site_id}/login/{action}", login)

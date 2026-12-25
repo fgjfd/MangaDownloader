@@ -11,8 +11,9 @@
 - 详情页  /books/{id}.html → SSR 有 h1 标题、封面（img[src*=zzxxv]）
   但**章节列表由 Vue 组件 JS 动态加载**（SSR 仅含最新1章+阅读按钮），
   必须浏览器渲染后取 a.comics-chapters__item
-- 章节列表项  a.comics-chapters__item，href=/chook/{cid}，从新到旧排列，
-  含重复渲染（"阅读"按钮/最新章节 与真实章节 href 重复），需按 href 去重
+- 详情页 SSR 同时含“最新章节”快捷区和“章节目录”完整列表，两者都会使用
+  a.comics-chapters__item。只解析章节目录容器 `div.switch-books.list`，
+  忽略“最新章节”区域；章节目录按从旧到新排列，按 href 去重并保持目录顺序
 - 章节阅读页  /chook/{cid} → 图片**SSR 明文**在 img.lazy-read 的 data-original
   （完整 CDN URL，如 http://f2-img.534zm.com/colafm/.../xxx.webp），
   带 Referer 可直连下载，无需解密、无需浏览器渲染
@@ -38,6 +39,9 @@ from server.refs import decode_ref, encode_ref
 from utils import is_normal_url
 
 # 站点登录标注：REQUIRES_LOGIN=False；SUPPORTS_COOKIE_INPUT=False；免登录可用；公开章节可直接浏览、搜索与下载，无需填写 Cookie
+
+# 只取“章节目录”完整列表，避免把上方“最新章节”快捷区混入章节顺序。
+CHAPTER_CATALOG_XPATH = '//div[contains(@class, "switch-books") and contains(@class, "list")]//a[contains(@class, "comics-chapters__item")]'
 
 class CaigleCrawler(SitePlugin):
     """拷贝漫画爬虫 (https://www.caigle.org/)"""
@@ -75,6 +79,9 @@ class CaigleCrawler(SitePlugin):
     NEEDS_BROWSER = False
     HOME_MODE = 'recommendations'
     HEALTH_PROBE_KEYWORD = '斗破苍穹'
+    FETCH_ATTEMPTS = 3
+    FETCH_TIMEOUT = 15
+    FETCH_RETRY_DELAY = 0.5
 
     # ========== 配置 ==========
     CONFIG = {
@@ -82,8 +89,8 @@ class CaigleCrawler(SitePlugin):
         'locators': {
             'search_result': 'xpath://a[contains(@class, "comics-card__poster")]',
             'cover_image': 'xpath://img[contains(@src, "zzxxv")]',
-            'all_chapters_btn': 'xpath://a[contains(@class, "comics-chapters__item")]',
-            'chapter_item': 'xpath://a[contains(@class, "comics-chapters__item")]',
+            'all_chapters_btn': 'xpath:' + CHAPTER_CATALOG_XPATH,
+            'chapter_item': 'xpath:' + CHAPTER_CATALOG_XPATH,
             'chapter_image': 'xpath://img[contains(@class, "lazy-read")]',
         },
         'image_attr': 'data-original',
@@ -118,14 +125,35 @@ class CaigleCrawler(SitePlugin):
             value = str(node if node is not None else '')
         return ' '.join(value.split())
 
+    def _fetch_page(self, url, mode='http', wait_xpath=None, timeout=15):
+        """请求页面；兼容旧测试 context（fetch_html 不接受 timeout 参数）。"""
+        try:
+            return self.ctx.fetch_html(url, mode=mode, wait_xpath=wait_xpath, timeout=timeout)
+        except TypeError:
+            return self.ctx.fetch_html(url, mode=mode, wait_xpath=wait_xpath)
+
     def _fetch_tree(self, url, mode='http', wait_xpath=None):
-        content = self.ctx.fetch_html(url, mode=mode, wait_xpath=wait_xpath)
-        if isinstance(content, bytes):
-            content = content.decode('utf-8', errors='replace')
-        tree = etree.HTML(str(content))
-        if tree is None:
-            raise BrowseError('PARSE_EMPTY', '页面没有可解析的 HTML')
-        return tree
+        last_error = None
+        for attempt in range(self.FETCH_ATTEMPTS):
+            try:
+                if attempt == self.FETCH_ATTEMPTS - 1:
+                    # 同一连接重试仍失败时，使用独立 requests 会话再试一次。
+                    content = self._fetch(url, retries=1, timeout=self.FETCH_TIMEOUT)
+                else:
+                    content = self._fetch_page(url, mode=mode, wait_xpath=wait_xpath,
+                                               timeout=self.FETCH_TIMEOUT)
+            except Exception as exc:
+                last_error = exc
+                if attempt + 1 < self.FETCH_ATTEMPTS:
+                    time.sleep(self.FETCH_RETRY_DELAY * (attempt + 1))
+                continue
+            if isinstance(content, bytes):
+                content = content.decode('utf-8', errors='replace')
+            tree = etree.HTML(str(content))
+            if tree is None:
+                raise BrowseError('PARSE_EMPTY', '页面没有可解析的 HTML')
+            return tree
+        raise BrowseError('FETCH_FAILED', '页面加载超时，请检查网络或稍后重试') from last_error
 
     def _card_values(self, tree, source_url):
         seen = set()
@@ -182,13 +210,13 @@ class CaigleCrawler(SitePlugin):
     def _chapter_refs(self, tree, detail_url):
         seen = set()
         values = []
-        for node in tree.xpath('//a[contains(@class, "comics-chapters__item")]'):
+        # 只读取“章节目录”容器；页面中的“最新章节”快捷区不参与解析。
+        for node in tree.xpath(CHAPTER_CATALOG_XPATH):
             href = self._absolute(detail_url, node.get('href'))
             if not href or href in seen:
                 continue
             seen.add(href)
             values.append((href, self._best_title(node.get('title'), self._text(node))))
-        values.reverse()
         return [ChapterRef(chapter_ref=encode_ref(url), index=index, title=title or '第{}章'.format(index),
                            url=url, source_urls={'detail_url': detail_url, 'chapter_url': url})
                 for index, (url, title) in enumerate(values, 1)]
@@ -325,7 +353,7 @@ class CaigleCrawler(SitePlugin):
             return 0
 
     def _get_chapter_urls_from_page(self, target_comic_tab):
-        """从渲染后详情页取全部章节链接（去重，从旧到新排序编号）"""
+        """从章节目录取全部章节链接（去重，保持目录从旧到新顺序）"""
         chapter_urls = []
         try:
             chapter_eles = target_comic_tab.eles(self.locators['chapter_item'], timeout=10)
@@ -342,8 +370,6 @@ class CaigleCrawler(SitePlugin):
                     title = ' '.join((ele.text or '').split())
                     items.append({'url': href, 'title': title, 'cid': self._extract_chook_id(href)})
 
-            # 页面从新到旧排列 → 反转为从旧到新并重新编号
-            items.reverse()
             for i, item in enumerate(items, 1):
                 chapter_urls.append({
                     'num': i,

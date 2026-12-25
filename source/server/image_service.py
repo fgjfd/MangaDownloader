@@ -3,11 +3,12 @@ import asyncio
 import ipaddress
 import os
 import re
+import socket
 import threading
 import time
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple, Union
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -18,7 +19,51 @@ from server.models import ImageRef
 from server.paths import cookies_dir
 
 Loader = Callable[[str, Dict[str, str], int], bytes]
-PRIVATE_HOST_RE = re.compile(r"^(localhost|127\.|10\.|192\.168\.|169\.254\.|0\.0\.0\.0$|::1$|.*\.local$)", re.IGNORECASE)
+PRIVATE_HOST_RE = re.compile(
+    r"^(localhost|127\.|10\.|192\.168\.|169\.254\.|0\.0\.0\.0$|::1$|.*\.local$|"
+    r"172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)",
+    re.IGNORECASE,
+)
+_BLOCKED_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15",
+    "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4", "255.255.255.255/32",
+    "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8", "2001:db8::/32",
+))
+_MAX_REDIRECTS = 5
+
+
+def _is_blocked_address(address) -> bool:
+    if address.is_private or address.is_loopback or address.is_link_local or address.is_unspecified or address.is_reserved or address.is_multicast:
+        return True
+    return any(address.version == network.version and address in network for network in _BLOCKED_NETWORKS)
+
+
+def _assert_public_resolution(host: str) -> None:
+    """Reject hostnames resolving to loopback/private/link-local addresses.
+
+    DNS failures are ignored here so the actual request can report its normal
+    upstream error; a successful resolution containing any blocked address is
+    rejected before the socket is opened.
+    """
+    host = str(host or "").strip().strip("[]").split("%", 1)[0]
+    if not host:
+        raise ImageError("UNSAFE_URL", 422, "图片地址缺少主机名")
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (socket.gaierror, OSError, UnicodeError):
+        return
+    for info in infos:
+        try:
+            raw = info[4][0]
+        except (IndexError, TypeError):
+            continue
+        try:
+            address = ipaddress.ip_address(str(raw).split("%", 1)[0])
+        except ValueError:
+            continue
+        if _is_blocked_address(address):
+            raise ImageError("UNSAFE_URL", 422, "图片地址解析到本地或私有主机")
 
 
 class ImageError(RuntimeError):
@@ -39,15 +84,22 @@ def _safe_url(url: str) -> str:
     if PRIVATE_HOST_RE.match(host):
         raise ImageError("UNSAFE_URL", 422, "图片地址指向本地或私有主机")
     try:
-        address = ipaddress.ip_address(host)
+        address = ipaddress.ip_address(host.split("%", 1)[0])
     except ValueError:
         address = None
-    if address is not None and (address.is_private or address.is_loopback or address.is_link_local or address.is_unspecified):
+    if address is not None and _is_blocked_address(address):
         raise ImageError("UNSAFE_URL", 422, "图片地址指向本地或私有主机")
     netloc = host
     if parts.port is not None:
         netloc += ":" + str(parts.port)
     return urlunsplit((parts.scheme.lower(), netloc, parts.path, parts.query, parts.fragment))
+
+
+def ensure_public_url(url: str) -> str:
+    """Validate a public HTTP(S) URL, including DNS resolution when available."""
+    safe = _safe_url(url)
+    _assert_public_resolution(urlsplit(safe).hostname or "")
+    return safe
 
 
 class ImageService:
@@ -202,7 +254,7 @@ class ImageService:
                     raise ImageError("TOO_LARGE", 413, "图片超过大小限制")
                 return result, None
             response = await loop.run_in_executor(None, self._http_fetch, ref.url, headers, None)
-            return response.content, response.url
+            return response.content, getattr(response, "url", None)
         except requests.Timeout as exc:
             raise ImageError("TIMEOUT", 504, "图片请求超时") from exc
         except requests.RequestException as exc:
@@ -212,22 +264,43 @@ class ImageService:
 
     def _http_fetch(self, url: str, headers: Dict[str, str], proxies) -> requests.Response:
         session = self._thread_session()
-        try:
-            response = session.get(url, headers=headers, timeout=(6, 20), proxies=proxies)
-        except (requests.Timeout, requests.ConnectionError):
-            # One quick retry for transient CDN hiccups before surfacing the error.
-            time.sleep(0.2)
-            response = session.get(url, headers=headers, timeout=(6, 20), proxies=proxies)
-        if response.status_code >= 500:
-            from downloader import get_system_proxy
-            proxy = get_system_proxy()
-            if proxy and proxies is None:
-                response = session.get(url, headers=headers, timeout=(6, 20), proxies=proxy)
-        if response.status_code != 200:
-            raise requests.RequestException("HTTP status {}".format(response.status_code))
-        if len(response.content) > 30 * 1024 * 1024:
-            raise ImageError("TOO_LARGE", 413, "图片超过大小限制")
-        return response
+        current = _safe_url(url)
+        for _ in range(_MAX_REDIRECTS + 1):
+            _assert_public_resolution(urlsplit(current).hostname or "")
+            try:
+                response = session.get(current, headers=headers, timeout=(6, 20),
+                                       proxies=proxies, allow_redirects=False)
+            except (requests.Timeout, requests.ConnectionError):
+                # One quick retry for transient CDN hiccups before surfacing the error.
+                time.sleep(0.2)
+                response = session.get(current, headers=headers, timeout=(6, 20),
+                                       proxies=proxies, allow_redirects=False)
+            if response.status_code >= 500:
+                from downloader import get_system_proxy
+                proxy = get_system_proxy()
+                if proxy and proxies is None:
+                    response = session.get(current, headers=headers, timeout=(6, 20),
+                                           proxies=proxy, allow_redirects=False)
+            status = int(getattr(response, "status_code", 0) or 0)
+            if status in (301, 302, 303, 307, 308):
+                location = ""
+                try:
+                    location = str((response.headers or {}).get("Location") or "").strip()
+                except (AttributeError, TypeError):
+                    location = ""
+                if not location:
+                    raise requests.RequestException("HTTP redirect without Location")
+                current = _safe_url(urljoin(current, location))
+                continue
+            if status != 200:
+                raise requests.RequestException("HTTP status {}".format(status))
+            final_url = getattr(response, "url", None) or current
+            _safe_url(final_url)
+            _assert_public_resolution(urlsplit(final_url).hostname or "")
+            if len(response.content) > 30 * 1024 * 1024:
+                raise ImageError("TOO_LARGE", 413, "图片超过大小限制")
+            return response
+        raise requests.RequestException("too many redirects")
 
     def _cookie(self, site_id: str, config: Dict[str, object]) -> Optional[str]:
         if self.cookie_provider is not None:

@@ -1,7 +1,17 @@
 """Atomic file-write helpers shared by the downloader and plugins."""
 import os
+import re
 import tempfile
 from pathlib import Path
+
+
+def safe_path_component(value, fallback="comic"):
+    """Sanitize one untrusted title/name used as a filesystem directory component."""
+    name = re.sub(r'[\\/:*?"<>|\r\n\t]', " ", str(value or ""))
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    if not name or name in (".", ".."):
+        return fallback
+    return name
 
 
 def atomic_write_bytes(path, data):

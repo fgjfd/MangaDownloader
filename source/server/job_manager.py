@@ -6,6 +6,7 @@ import os
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 from collections import deque
 from pathlib import Path
@@ -58,6 +59,7 @@ class JobManager:
         self._progress_clock = {}
         self._progress_bytes = {}
         self._last_progress_emit = {}
+        self._eta_started = {}
         self._last_persist = 0.0
         self._stopping = False
         self._workers = []
@@ -214,12 +216,18 @@ class JobManager:
 
     def set_phase(self, job_id, phase):
         """Set phase and publish an immediate update."""
+        now = float(self.clock())
         with self._lock:
             current = self._jobs.get(job_id)
             if current is None:
                 return None
             progress = dict(current.progress)
+            previous_phase = progress.get("phase")
             progress["phase"] = phase
+            if phase == "downloading" and previous_phase != "downloading":
+                self._eta_started[job_id] = now
+            elif phase == "queued":
+                self._eta_started.pop(job_id, None)
             values = current.to_dict()
             values.update(progress=progress, status=phase if phase != "queued" else "queued")
             job = JobState.from_dict(values)
@@ -270,11 +278,15 @@ class JobManager:
                 progress["percent"] = 10.0 + 80.0 * min(1.0, float(done) / total)
             elif progress.get("chapters_total"):
                 progress["percent"] = 10.0 + 80.0 * min(1.0, float(progress.get("chapters_done", 0)) / progress["chapters_total"])
-            speed = float(progress.get("speed_bps") or 0)
-            bytes_done = float(progress.get("bytes_done") or 0)
-            if speed > 0 and done > 0 and bytes_done > 0 and total > done:
-                avg_bytes_per_image = bytes_done / float(done)
-                progress["eta_seconds"] = round((total - done) * avg_bytes_per_image / speed, 1)
+            started = self._eta_started.setdefault(job_id, now)
+            elapsed_total = now - started
+            if total > 0 and done >= total:
+                progress["eta_seconds"] = 0.0
+            elif total > done > 0 and elapsed_total > 0:
+                # Use the overall image count and cumulative elapsed time per
+                # completed image instead of noisy per-callback byte speed.
+                seconds_per_image = elapsed_total / float(done)
+                progress["eta_seconds"] = round((total - done) * seconds_per_image, 1)
             else:
                 progress["eta_seconds"] = None
             values = current.to_dict()
@@ -364,6 +376,7 @@ class JobManager:
             job = JobState.from_dict(values)
             self._jobs[job_id] = job
             self._last_progress_emit[job_id] = float(self.clock())
+            self._eta_started.pop(job_id, None)
         self._persist()
         self._emit("job.completed", job.to_dict())
         return job
@@ -381,29 +394,78 @@ class JobManager:
         # Mark cancelled immediately so UI/REST never stays stuck in downloading/queued.
         return self.finish(job_id, "cancelled", error="cancelled")
 
-    def retry_failed(self, job_id):
-        """Requeue one failed job with the same identifier."""
-        job = self.get(job_id)
-        if job is None:
-            raise KeyError(job_id)
-        if job.status != "failed" or not job.result:
-            raise ValueError("only failed jobs with a result can be retried")
-        with self._lock:
-            self._cancel[job_id] = threading.Event()
-            values = job.to_dict()
-            values.update(status="queued", error=None, finished_at=None)
-            updated = JobState.from_dict(values)
-            options = dict(updated.options)
-            options["_retry"] = True
-            updated = JobState.from_dict(dict(updated.to_dict(), options=options))
-            self._jobs[job_id] = updated
+    def _clear_runtime_progress(self, job_id):
+        self._progress_clock.pop(job_id, None)
+        self._progress_bytes.pop(job_id, None)
+        self._eta_started.pop(job_id, None)
+
+    def _queued_progress(self, job):
+        return {
+            "phase": "queued",
+            "chapters_total": len(job.chapters or []),
+            "chapters_done": 0,
+            "images_total": 0,
+            "images_done": 0,
+            "bytes_done": 0,
+            "speed_bps": 0.0,
+            "percent": 0.0,
+            "eta_seconds": None,
+        }
+
+    def _enqueue_existing(self, job_id, updated):
         with self._dispatch:
-            self._pending.append(job_id)
+            if job_id not in self._pending:
+                self._pending.append(job_id)
             self._ensure_workers_locked()
             self._dispatch.notify_all()
         self._persist()
         self._emit("job.updated", self.get(job_id).to_dict())
         return self.get(job_id)
+
+    def retry_failed(self, job_id):
+        """Retry failed images for failed or partially completed jobs."""
+        job = self.get(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        result = job.result if isinstance(job.result, dict) else {}
+        if job.status not in ("failed", "completed") or not result.get("failed_json_path"):
+            raise ValueError("only jobs with failed images can be retried")
+        with self._lock:
+            self._cancel[job_id] = threading.Event()
+            self._clear_runtime_progress(job_id)
+            values = job.to_dict()
+            values.update(status="queued", error=None, finished_at=None, started_at=None)
+            options = dict(job.options)
+            options["_retry"] = True
+            values["options"] = options
+            values["progress"] = self._queued_progress(job)
+            self._jobs[job_id] = JobState.from_dict(values)
+        return self._enqueue_existing(job_id, self._jobs[job_id])
+
+    def redownload(self, job_id):
+        """Re-run a failed job from scratch using its original chapter selection."""
+        job = self.get(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        if job.status != "failed":
+            raise ValueError("only failed jobs can be redownloaded")
+        with self._lock:
+            self._cancel[job_id] = threading.Event()
+            self._clear_runtime_progress(job_id)
+            values = job.to_dict()
+            options = dict(job.options)
+            options.pop("_retry", None)
+            values.update(
+                status="queued",
+                error=None,
+                result=None,
+                started_at=None,
+                finished_at=None,
+                options=options,
+                progress=self._queued_progress(job),
+            )
+            self._jobs[job_id] = JobState.from_dict(values)
+        return self._enqueue_existing(job_id, self._jobs[job_id])
 
     def delete(self, job_id):
         """Delete a finished job/history record (active jobs must be cancelled first)."""
@@ -418,6 +480,7 @@ class JobManager:
             self._progress_clock.pop(job_id, None)
             self._progress_bytes.pop(job_id, None)
             self._last_progress_emit.pop(job_id, None)
+            self._eta_started.pop(job_id, None)
         log_path = self.job_log_path(job_id)
         if log_path is not None:
             try:
@@ -472,12 +535,19 @@ class JobManager:
             if current is not None and current.status not in TERMINAL_STATUSES:
                 self.finish(job_id, "completed", result=current.result)
         except JobCancelled:
+            self._append_log_file(job_id, "任务已取消")
             self.finish(job_id, "cancelled", error="cancelled")
         except Exception as exc:
             current = self.get(job_id)
             if current is not None and current.status not in TERMINAL_STATUSES:
-                self._append_log_file(job_id, "任务失败：%s" % exc)
-                self.finish(job_id, "failed", error=str(exc), result=current.result)
+                detail = "%s: %s" % (type(exc).__name__, exc)
+                self.append_log(job_id, "任务失败：%s" % detail)
+                try:
+                    for line in traceback.format_exc().rstrip().splitlines()[-25:]:
+                        self._append_log_file(job_id, "  " + line)
+                except Exception:
+                    pass
+                self.finish(job_id, "failed", error=detail, result=current.result)
 
     def _worker(self):
         while True:

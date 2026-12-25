@@ -93,9 +93,8 @@ class BilibiliCrawler(SitePlugin):
     STABLE_CHAPTER_COUNT = True
 
     # 页面加载前注入的钩子：捕获所有createObjectURL产生的blob（解密后的明文图片）
-    # at字段记录捕获时间，供提取时按时间排序（双缓冲预加载可能打乱捕获顺序）；
-    # canvas字段记录捕获瞬间当前画布的DOM位置(x/y)，供双页/从右往左阅读器
-    # 在同一跨页画布内按左右位置重建阅读顺序（右页x大在前）。
+    # 同时记录每张画布最后绘制的blob地址：预加载/并行解密会让捕获顺序与阅读顺序不一致，
+    # 翻页时按画布实际位置读取__lastBlobUrl 才能还原真实阅读顺序。
     BLOB_HOOK_JS = """
     window.__captured_blobs = window.__captured_blobs || [];
     if (!window.__blob_hook_installed) {
@@ -113,6 +112,17 @@ class BilibiliCrawler(SitePlugin):
                 window.__captured_blobs.push({url: url, size: obj.size || 0, type: obj.type || '', at: Date.now(), canvas: pos});
             }
             return url;
+        };
+        var __orig_drawImage = CanvasRenderingContext2D.prototype.drawImage;
+        CanvasRenderingContext2D.prototype.drawImage = function() {
+            try {
+                var src = arguments[0];
+                var srcUrl = src && (src.src || src.currentSrc || src.__lastBlobUrl);
+                if (srcUrl && String(srcUrl).indexOf('blob:') === 0) {
+                    this.canvas.__lastBlobUrl = srcUrl;
+                }
+            } catch (e) {}
+            return __orig_drawImage.apply(this, arguments);
         };
     }
     """
@@ -269,22 +279,44 @@ class BilibiliCrawler(SitePlugin):
                 return value
         return 'mc' + comic_id
 
+    def _merge_cards(self, raw_cards, base_url):
+        """按详情URL合并同一卡片的图片链接与标题链接，优先保留非空真实标题/封面。"""
+        merged = {}
+        order = []
+        for card in raw_cards:
+            if not isinstance(card, dict):
+                continue
+            detail_url = self._absolute_url(base_url, str(card.get('href') or ''))
+            match = re.search(r'/detail/mc(\d+)', detail_url)
+            if not match:
+                continue
+            comic_id = match.group(1)
+            image = card.get('image') if isinstance(card.get('image'), dict) else {}
+            raw_title = ''
+            for value in (card.get('text', ''), card.get('title', ''), image.get('alt', ''), image.get('title', '')):
+                value = ' '.join(str(value).split())
+                if value:
+                    raw_title = value
+                    break
+            title = raw_title or ('mc' + comic_id)
+            real_title = bool(raw_title)
+            cover_url = self._absolute_url(base_url, image.get('src') or image.get('data-src'))
+            if detail_url not in merged:
+                merged[detail_url] = [comic_id, title, detail_url, cover_url, real_title]
+                order.append(detail_url)
+            else:
+                entry = merged[detail_url]
+                if not entry[4] and real_title:
+                    entry[1] = title
+                    entry[4] = True
+                if not entry[3] and cover_url:
+                    entry[3] = cover_url
+        return [(merged[u][0], merged[u][1], merged[u][2], merged[u][3]) for u in order]
+
     def _cards(self, html, base_url):
         parser = _CardParser()
         parser.feed(html or '')
-        cards = []
-        seen = set()
-        for card in parser.cards:
-            detail_url = self._absolute_url(base_url, card['href'])
-            match = re.search(r'/detail/mc(\d+)', detail_url)
-            if not match or detail_url in seen:
-                continue
-            seen.add(detail_url)
-            comic_id = match.group(1)
-            image = card.get('image', {})
-            cover_url = self._absolute_url(base_url, image.get('src') or image.get('data-src'))
-            cards.append((comic_id, self._card_title(card, comic_id), detail_url, cover_url))
-        return cards
+        return self._merge_cards(parser.cards, base_url)
 
     def _browser_cards(self, base_url):
         tab = getattr(self.crawler, 'tab', None)
@@ -302,22 +334,7 @@ class BilibiliCrawler(SitePlugin):
         });
         return result;
         """)
-        cards = []
-        seen = set()
-        for card in raw_cards if isinstance(raw_cards, list) else []:
-            if not isinstance(card, dict):
-                continue
-            detail_url = self._absolute_url(base_url, str(card.get('href') or ''))
-            match = re.search(r'/detail/mc(\d+)', detail_url)
-            if not match or detail_url in seen:
-                continue
-            seen.add(detail_url)
-            comic_id = match.group(1)
-            image = card.get('image') if isinstance(card.get('image'), dict) else {}
-            title = self._card_title(card, comic_id)
-            cover_url = self._absolute_url(base_url, image.get('src') or image.get('data-src'))
-            cards.append((comic_id, title, detail_url, cover_url))
-        return cards
+        return self._merge_cards(raw_cards if isinstance(raw_cards, list) else [], base_url)
 
     def _summary(self, comic_id, title, detail_url, cover_url):
         cover = ImageRef(url=cover_url, referer=self.SITE_URL,
@@ -330,8 +347,16 @@ class BilibiliCrawler(SitePlugin):
         fetch_html = getattr(self.crawler, 'fetch_html', None)
         if callable(fetch_html):
             return fetch_html(url, mode=mode, wait_xpath=wait_xpath, scroll_times=scroll_times)
-        self.crawler.tab.get(url)
-        return getattr(self.crawler.tab, 'html', '')
+        tab = self.crawler.tab
+        tab.get(url)
+        if wait_xpath:
+            selector = wait_xpath if ':' in wait_xpath[:8] else 'css:' + wait_xpath
+            try:
+                tab.ele(selector, timeout=15)
+            except Exception:
+                pass
+            time.sleep(1)
+        return getattr(tab, 'html', '')
 
     def get_home_feed(self, page=1):
         url = self.SITE_URL
