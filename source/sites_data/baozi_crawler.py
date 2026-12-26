@@ -76,24 +76,51 @@ class BaoziCrawler(SitePlugin):
     def _document(source):
         return html.fromstring(source or '<html></html>')
 
-    @staticmethod
-    def _ref_for_url(url):
+    _REF_ORIGIN = 'https://cn.bzmanga.com'
+
+    @classmethod
+    def _ref_for_url(cls, url):
         """Encode short URLs normally; compress long chapter URLs to fit the ref limit."""
         try:
-            return encode_ref(url)
+            encoded = encode_ref(url)
         except ValueError:
-            raw = zlib.compress(url.encode('utf-8'), 9)
-            return 'zb' + base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
+            encoded = ''
+        if encoded and len(encoded) <= 160:
+            return encoded
+        text = str(url or '')
+        payload = text
+        if text.startswith(cls._REF_ORIGIN):
+            payload = text[len(cls._REF_ORIGIN):] or '/'
+        elif text.startswith('http://cn.bzmanga.com'):
+            payload = text[len('http://cn.bzmanga.com'):] or '/'
+        # Raw DEFLATE of the site-relative URL is shorter than zlib-wrapped
+        # full URLs, keeping even long comic/chapter slugs within 160 chars.
+        compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
+        raw = compressor.compress(payload.encode('utf-8')) + compressor.flush()
+        return 'zb' + base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
 
-    @staticmethod
-    def _url_from_ref(ref):
+    @classmethod
+    def _url_from_ref(cls, ref):
         value = str(ref or '')
         if value.startswith('zb') and len(value) > 2:
             try:
                 raw = base64.urlsafe_b64decode(value[2:] + '=' * (-len(value[2:]) % 4))
-                return zlib.decompress(raw).decode('utf-8')
-            except (ValueError, TypeError, zlib.error):
-                pass
+            except (ValueError, TypeError):
+                raw = None
+            if raw is not None:
+                try:
+                    text = zlib.decompress(raw, -15).decode('utf-8')
+                    if text.startswith('/'):
+                        return cls._REF_ORIGIN + text
+                    if text.startswith(('http://', 'https://')):
+                        return text
+                except (ValueError, TypeError, zlib.error, UnicodeDecodeError):
+                    pass
+                try:
+                    # Legacy refs were zlib-wrapped full URLs.
+                    return zlib.decompress(raw).decode('utf-8')
+                except (ValueError, TypeError, zlib.error, UnicodeDecodeError):
+                    pass
         return decode_ref(value)
 
     @staticmethod
@@ -272,6 +299,13 @@ class BaoziCrawler(SitePlugin):
             current_url = next_url
             page += 1
         if not urls:
+            page_text = str(content or '')
+            try:
+                page_text += ' ' + self._document(content).text_content()
+            except Exception:
+                pass
+            if any(marker in page_text for marker in ('屏蔽处理', '部份数据缺少', '部分数据缺少')):
+                raise BrowseError('CHAPTER_BLOCKED', '包子漫画该章节已被源站屏蔽（页面无可用图片）')
             raise BrowseError('NO_IMAGES', '包子漫画章节没有可用图片')
         referer = self.CONFIG.get('image_referer') or 'https://cn.bzmanga.com/'
         images = [ImageRef(url=url, referer=referer, kind='http',

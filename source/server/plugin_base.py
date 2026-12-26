@@ -211,7 +211,19 @@ class SitePlugin:
         browser_render = bool(self.CONFIG.get("browser_render"))
         total = len(chapters)
         for done, chapter in enumerate(chapters, 1):
-            images = self.get_chapter_images(chapter.chapter_ref)
+            try:
+                images = self.get_chapter_images(chapter.chapter_ref)
+            except BrowseError as exc:
+                # Auth/capability errors affect the whole site session; content
+                # errors (blocked/empty chapter, single-chapter timeout, ...) must
+                # only skip that chapter instead of aborting a multi-chapter plan.
+                if isinstance(exc, (AuthRequiredError, NotSupportedError)):
+                    raise
+                print("章节解析失败，已跳过：第%s章 %s（%s）" % (
+                    chapter.index, chapter.title, str(exc)[:120]))
+                if progress_cb is not None:
+                    progress_cb(done, total)
+                continue
             hrefs = [] if browser_render else [ref.url for ref in images.images]
             plans.append({"chapter_num": chapter.index, "title": chapter.title, "herf_list": hrefs, "url": chapter.url, "index": chapter.index})
             if progress_cb is not None:

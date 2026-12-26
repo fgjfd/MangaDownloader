@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 # 登录要求：无需登录
 # Cookie 支持：不需要 Cookie
-# 登录说明：免登录即可浏览、搜索；章节图由页面 JS 解密，无需登录
+# 登录说明：免登录即可浏览、搜索；章节图片参数通过 HTTP 页面与本地解密获取，无需登录
+import base64
+import json
 import re
 import threading
 import time
@@ -18,7 +20,7 @@ from utils import is_normal_url
 # 站点登录标注：REQUIRES_LOGIN=False；SUPPORTS_COOKIE_INPUT=False；免登录可用；章节图片由页面 JS 解密，无需填写 Cookie
 
 class HaoduomanCrawler(SitePlugin):
-    """好多漫爬虫，浏览器负责动态页面，图片 URL 从解密后的 params 获取。"""
+    """好多漫爬虫，页面与图片接口均可通过 HTTP 请求获取，图片参数本地解密。"""
 
     SITE_NAME = '好多漫'
     SITE_URL = 'https://www.haoduoman.com/'
@@ -51,8 +53,9 @@ class HaoduomanCrawler(SitePlugin):
     REQUIRES_LOGIN = False
     SUPPORTS_COOKIE_INPUT = False
     # 登录说明：免登录可用；章节图片由页面 JS 解密，无需填写 Cookie
-    LOGIN_NOTE = "免登录可用；章节图片由页面 JS 解密，无需填写 Cookie"
-    NEEDS_BROWSER = True
+    LOGIN_NOTE = "免登录可用"
+    # 图片接口参数可在本地解密，浏览与下载无需浏览器。
+    NEEDS_BROWSER = False
     HEALTH_PROBE_KEYWORD = '斗破苍穹'
     HOME_MODE = 'recommendations'
 
@@ -117,7 +120,7 @@ class HaoduomanCrawler(SitePlugin):
         blocked = ('logo', '/static/img/', '234x60', 'banner', 'advert', 'qrcode', 'avatar', 'default')
         return not any(token in lowered for token in blocked)
 
-    def _cards(self, tree, source_url):
+    def _cards(self, tree, source_url, require_cover=True):
         cards = []
         seen = set()
         for anchor in tree.xpath('//a[contains(@href, "/manhua/")]'):
@@ -139,7 +142,9 @@ class HaoduomanCrawler(SitePlugin):
                 if self._cover_usable(candidate):
                     cover = candidate
                     break
-            if not cover or href in seen:
+            if href in seen:
+                continue
+            if require_cover and not cover:
                 continue
             title = self._text(anchor.get('title') or anchor.get('alt'))
             if not title:
@@ -160,7 +165,8 @@ class HaoduomanCrawler(SitePlugin):
     def _summaries(self, cards, source_url):
         referer = self.CONFIG.get('image_referer') or self.SITE_URL
         return [ComicSummary(site_id=self.CONFIG['site_id'], title=title, comic_ref=encode_ref(href), detail_url=href,
-                             cover=ImageRef(url=cover, referer=referer), cover_url=cover, source_urls={'search_url': source_url, 'detail_url': href, 'cover_url': cover})
+                             cover=ImageRef(url=cover, referer=referer) if cover else None, cover_url=cover,
+                             source_urls={'search_url': source_url, 'detail_url': href, 'cover_url': cover})
                 for title, href, cover in cards]
 
     def get_home_feed(self, page=1):
@@ -192,7 +198,7 @@ class HaoduomanCrawler(SitePlugin):
         cards = []
         try:
             html = self.ctx.fetch_html(search_url, mode='http', timeout=20)
-            cards = self._cards(self._tree(html), search_url)
+            cards = self._cards(self._tree(html), search_url, require_cover=False)
         except Exception:
             cards = []
         if not cards:
@@ -205,7 +211,7 @@ class HaoduomanCrawler(SitePlugin):
             input_ele.input(keyword)
             button.click()
             html = getattr(tab, 'html', '')
-            cards = self._cards(self._tree(html), self.SITE_URL)
+            cards = self._cards(self._tree(html), self.SITE_URL, require_cover=False)
         if not cards:
             raise BrowseError('NO_RESULT', '搜索没有结果')
         return PageResult(site_id=self.CONFIG['site_id'], items=self._summaries(cards, search_url), page=page, has_more=False,
@@ -282,18 +288,70 @@ class HaoduomanCrawler(SitePlugin):
     def list_chapters(self, comic_ref):
         return self.get_comic_detail(comic_ref).chapters
 
-    def get_chapter_images(self, chapter_ref):
-        """Read decrypted global params from the persistent browser tab with retries."""
-        chapter_url = decode_ref(chapter_ref)
-        tab = self._tab()
-        tab.get(chapter_url)
+    _IMAGE_KEY_HEX = '355626526f52254a6640704a50796446'
+
+    @classmethod
+    def _decrypt_chapter_params(cls, html_text):
+        """Decrypt the inline chapter params without requiring a browser."""
+        match = re.search(r"params\s*=\s*'((?:\\.|[^'])*)'", str(html_text or ''))
+        if not match:
+            raise BrowseError('NO_IMAGES', '章节页面缺少 params')
+        try:
+            encoded = json.loads('"' + match.group(1).replace('"', '\\"') + '"')
+            blob = base64.b64decode(encoded)
+        except (TypeError, ValueError, UnicodeDecodeError) as exc:
+            raise BrowseError('NO_IMAGES', '章节 params 编码无效') from exc
+        if len(blob) <= 16:
+            raise BrowseError('NO_IMAGES', '章节 params 密文长度不足')
+        try:
+            from Crypto.Cipher import AES
+            from Crypto.Util.Padding import unpad
+            key = bytes.fromhex(cls._IMAGE_KEY_HEX)
+            plain = unpad(AES.new(key, AES.MODE_CBC, blob[:16]).decrypt(blob[16:]), AES.block_size)
+            data = json.loads(plain.decode('utf-8'))
+        except Exception as exc:
+            raise BrowseError('NO_IMAGES', '章节 params 解密失败') from exc
+        if not isinstance(data, dict):
+            raise BrowseError('NO_IMAGES', '章节 params 内容无效')
+        return data
+
+    @classmethod
+    def _image_urls_from_params(cls, params, chapter_url):
+        raw_images = params.get('chapter_images') or []
+        if not isinstance(raw_images, list):
+            raise BrowseError('NO_IMAGES', '章节 params 解密后没有图片')
+        hosts = params.get('images_hosts') or []
+        host = str(params.get('images_domain') or (hosts[0] if isinstance(hosts, list) and hosts else '') or params.get('cdnurl') or '')
+        encode_base64 = bool(params.get('images_base64'))
         urls = []
-        for _ in range(4):
-            values = tab.run_js(self._CHAPTER_IMAGES_JS, timeout=10) or []
-            urls = [value for value in values if is_normal_url(value)]
-            if urls:
-                break
-            time.sleep(0.05)
+        for value in raw_images:
+            item = str(value or '').strip()
+            if not item:
+                continue
+            if encode_base64:
+                try:
+                    item = base64.b64decode(item).decode('utf-8')
+                except Exception:
+                    continue
+            if item.lower().startswith(('data:', 'javascript:', 'mailto:')):
+                continue
+            if item.startswith('//'):
+                item = 'https:' + item
+            elif not item.startswith(('http://', 'https://')):
+                item = (host.rstrip('/') + '/' + item.lstrip('/')) if host else urljoin(chapter_url, item)
+            if is_normal_url(item) and item not in urls:
+                urls.append(item)
+        return urls
+
+    def get_chapter_images(self, chapter_ref):
+        """Fetch chapter HTML over HTTP and decrypt the inline image params locally."""
+        chapter_url = decode_ref(chapter_ref)
+        try:
+            content = self.ctx.fetch_html(chapter_url, mode='http', timeout=20)
+        except Exception as exc:
+            raise BrowseError('UPSTREAM', '章节页面请求失败: %s' % str(exc)[:80]) from exc
+        params = self._decrypt_chapter_params(content)
+        urls = self._image_urls_from_params(params, chapter_url)
         if not urls:
             raise BrowseError('NO_IMAGES', '章节 params 解密后没有图片')
         referer = self.CONFIG.get('image_referer') or self.SITE_URL

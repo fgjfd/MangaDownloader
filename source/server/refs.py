@@ -4,7 +4,7 @@ import binascii
 import re
 from urllib.parse import urljoin, urlparse
 
-REF_RE = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
+REF_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
 
 
 def encode_ref(url_or_id: str) -> str:

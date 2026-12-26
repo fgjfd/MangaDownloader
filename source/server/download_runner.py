@@ -118,7 +118,8 @@ class DownloadRunner:
                              first_timeout=int(settings.get("first_timeout", 8)),
                              retry_timeout=int(settings.get("retry_timeout", 15)),
                              download_thread_count=int(settings.get("download_thread_count", settings.get("download_threads", 4))),
-                             use_thread_only=bool(settings.get("use_thread_only", False)),
+                             use_thread_only=(bool(settings.get("use_thread_only", False)) or
+                                              str(settings.get("download_mode", "")).strip().lower() == "thread_only"),
                              create_zip=bool(settings.get("create_zip", False)))
 
     def _retry(self, job, manager, cancel_event, settings, plugin):
@@ -227,6 +228,25 @@ class DownloadRunner:
             data = [{"chapter_num": c.index, "title": c.title, "herf_list": [], "url": c.url} for c in chapters]
         chapters_data = data if isinstance(data, list) else [data]
         manager.append_log(job.id, "下载计划完成：%d 章，耗时 %.2fs" % (len(chapters_data), time.time() - plan_started))
+        planned_indices = {str(item.get("chapter_num")) for item in chapters_data
+                           if isinstance(item, dict) and item.get("chapter_num") is not None}
+        planned_urls = {str(item.get("url")) for item in chapters_data
+                        if isinstance(item, dict) and item.get("url")}
+        skipped_chapters = [
+            {"index": chapter.index, "title": chapter.title, "url": chapter.url}
+            for chapter in chapters
+            if str(chapter.index) not in planned_indices and str(chapter.url) not in planned_urls
+        ]
+        if skipped_chapters:
+            preview_skipped = "、".join(
+                "第%s章 %s" % (item["index"], item["title"]) for item in skipped_chapters[:12]
+            )
+            if len(skipped_chapters) > 12:
+                preview_skipped += " 等共%d章" % len(skipped_chapters)
+            manager.append_log(job.id, "计划跳过 %d 章（单章无图/源站屏蔽/超时等），其余章节继续下载：%s" % (
+                len(skipped_chapters), preview_skipped))
+        if skipped_chapters and not chapters_data:
+            raise ValueError("所选章节均无法解析（无可用图片），已跳过 %d 章" % len(skipped_chapters))
         browser_render_job = bool((getattr(plugin, "CONFIG", {}) or {}).get("browser_render"))
         total_images = 0 if browser_render_job else sum(len(item.get("herf_list", [])) for item in chapters_data)
         manager.append_log(job.id, "计划摘要：图片总数=%d 渲染模式=%s" % (
@@ -358,10 +378,12 @@ class DownloadRunner:
         result = {"output_dir": output_dir, "failed_downloads": failed,
                   "failed_json_path": failed_path, "zip_path": zip_path,
                   "retryable": bool(failed_path or failed),
+                  "skipped_chapters": skipped_chapters,
                   "render_mode": (getattr(plugin, "CONFIG", {}) or {}).get("render_mode") or
                   ("canvas" if (getattr(plugin, "CONFIG", {}) or {}).get("browser_render") else None),
                   "dry_run": False}
         manager.update_progress(job.id, chapters_done=len(chapters_data))
-        manager.append_log(job.id, "任务完成：输出目录=%s，失败图片=%d 张" % (
-            output_dir, len(failed or [])))
+        manager.append_log(job.id, "任务完成：输出目录=%s，失败图片=%d 张%s" % (
+            output_dir, len(failed or []),
+            ("，跳过章节=%d" % len(skipped_chapters)) if skipped_chapters else ""))
         manager.finish(job.id, "completed", result=result)

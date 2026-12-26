@@ -969,7 +969,7 @@ def _browser_process_chapter_blob(site_crawler, chapter_data, main_folder,
             traversal_done = cur >= total
             failed, saved_count = _blob_extract_and_save(
                 chapter_tab, folder_name, chapter_num, cfg, total, progress_callback,
-                ordered_urls=ordered_urls)
+                options=options, ordered_urls=ordered_urls)
 
             if not failed:
                 break
@@ -1040,51 +1040,65 @@ def is_browser_render_site(site_crawler):
     return bool(getattr(site_crawler, 'CONFIG', {}).get('browser_render', False))
 
 
-async def download_with_aiohttp(url, file_path, timeout=10, proxy=None, options=None):
-    """使用aiohttp下载（代理返回5xx时自动直连重试一次：部分CDN拒绝代理出口IP）"""
-    # 使用传入的代理或全局代理（惰性检测）
+def _new_download_session(concurrent_limit=8, options=None):
+    """Create one reusable aiohttp session for a whole download batch/job."""
+    limit = max(1, int(concurrent_limit or 1))
+    connector = aiohttp.TCPConnector(
+        limit=limit,
+        limit_per_host=limit,
+        enable_cleanup_closed=True,
+        ssl=False,
+    )
+    return aiohttp.ClientSession(connector=connector, headers=_build_download_headers(options))
+
+
+async def _close_download_session(session):
+    """Close a shared session and yield once so transport close callbacks run before loop shutdown."""
+    if session is None:
+        return
+    try:
+        await session.close()
+    finally:
+        await asyncio.sleep(0)
+
+
+async def download_with_session(session, url, file_path, timeout=10, proxy=None, options=None):
+    """Download one image with a shared aiohttp session (5xx retries direct once)."""
     active_proxy = get_active_proxy()
     proxy_url = proxy or (active_proxy.get('https') if active_proxy else None)
     attempts = [proxy_url, None] if proxy_url else [None]
     last_info = "未知错误"
+    headers = _build_download_headers(options)
 
     for attempt_proxy in attempts:
         try:
-            connector = aiohttp.TCPConnector(
-                limit=1,
-                enable_cleanup_closed=True,
-                force_close=True,
-                ssl=False
-            )
-
-            async with aiohttp.ClientSession(
-                connector=connector,
+            async with session.get(
+                url,
+                allow_redirects=True,
+                proxy=attempt_proxy,
                 timeout=aiohttp.ClientTimeout(total=timeout),
-                headers=_build_download_headers(options)
-            ) as session:
-                async with session.get(url, allow_redirects=True, proxy=attempt_proxy) as response:
-                    if response.status == 200:
-                        content = await response.read()
-                        # 解密后写盘（站点CONFIG声明decrypt时）
-                        if options is not None or _ACTIVE_DECRYPTOR:
-                            content = _decrypt_content(content, options, url)
-                            if content is None:
-                                return False, "解密失败"
-                        # 只要有内容就算成功（即使是空白图片）；临时文件原子替换避免半张图
-                        if len(content) > 0:
-                            loop = asyncio.get_event_loop()
-                            await loop.run_in_executor(None, atomic_write_bytes, file_path, content)
-                            return True, len(content)
-                        else:
-                            return False, "内容为空"
-                    else:
-                        if 500 <= response.status < 600:
-                            last_info = f"服务端错误(状态码{response.status})，源站文件可能已损坏，非客户端问题"
-                            if attempt_proxy:
-                                # 可能是CDN拒绝代理出口IP，改用直连重试
-                                continue
-                            return False, last_info
-                        return False, f"状态码{response.status}"
+                headers=headers,
+            ) as response:
+                if response.status == 200:
+                    content = await response.read()
+                    # 解密后写盘（站点CONFIG声明decrypt时）
+                    if options is not None or _ACTIVE_DECRYPTOR:
+                        content = _decrypt_content(content, options, url)
+                        if content is None:
+                            return False, "解密失败"
+                    # 只要有内容就算成功（即使是空白图片）；临时文件原子替换避免半张图
+                    if len(content) > 0:
+                        loop = asyncio.get_running_loop()
+                        await loop.run_in_executor(None, atomic_write_bytes, file_path, content)
+                        return True, len(content)
+                    return False, "内容为空"
+                if 500 <= response.status < 600:
+                    last_info = f"服务端错误(状态码{response.status})，源站文件可能已损坏，非客户端问题"
+                    if attempt_proxy:
+                        # 可能是CDN拒绝代理出口IP，改用直连重试
+                        continue
+                    return False, last_info
+                return False, f"状态码{response.status}"
         except asyncio.TimeoutError:
             last_info = "超时"
             if attempt_proxy:
@@ -1095,6 +1109,23 @@ async def download_with_aiohttp(url, file_path, timeout=10, proxy=None, options=
                 continue
 
     return False, last_info
+
+
+async def download_with_aiohttp(url, file_path, timeout=10, proxy=None, options=None):
+    """单张图片下载入口（封面/独立调用）；批量下载请复用 download_with_session。"""
+    connector = aiohttp.TCPConnector(
+        limit=1,
+        enable_cleanup_closed=True,
+        force_close=True,
+        ssl=False
+    )
+    async with aiohttp.ClientSession(
+        connector=connector,
+        timeout=aiohttp.ClientTimeout(total=timeout),
+        headers=_build_download_headers(options)
+    ) as session:
+        return await download_with_session(session, url, file_path, timeout=timeout,
+                                           proxy=proxy, options=options)
 
 
 def download_with_requests(url, file_path, timeout=10, proxy=None, options=None):
@@ -1143,10 +1174,10 @@ def download_with_requests(url, file_path, timeout=10, proxy=None, options=None)
     return False, last_info
 
 
-async def download_image(url, index, folder_name, chapter_num, progress_callback=None, timeout=10, options=None):
+async def download_image(url, index, folder_name, chapter_num, progress_callback=None, timeout=10, options=None, session=None):
     """
     下载单张图片
-    先用aiohttp下载，失败则返回错误信息（不立即重试）
+    批量下载传入共享 session 复用连接，失败则返回错误信息（不立即重试）
     
     Args:
         timeout: 下载超时时间（秒）
@@ -1154,7 +1185,10 @@ async def download_image(url, index, folder_name, chapter_num, progress_callback
     ext = options.image_ext if options is not None else _ACTIVE_IMAGE_EXT
     file_path = os.path.join(folder_name, format_image_name(index, f".{ext}", options))
     
-    success, info = await download_with_aiohttp(url, file_path, timeout=timeout, options=options)
+    if session is None:
+        success, info = await download_with_aiohttp(url, file_path, timeout=timeout, options=options)
+    else:
+        success, info = await download_with_session(session, url, file_path, timeout=timeout, options=options)
     if success:
         print(f"  ✓ 第{index}张图片下载成功")
         if progress_callback:
@@ -1162,7 +1196,7 @@ async def download_image(url, index, folder_name, chapter_num, progress_callback
         return None  # 成功，无失败信息
     
     # 下载失败，返回错误信息（不立即重试，最后统一处理）
-    print(f"  ✗ 第{index}张下载失败: {info}")
+    print(f"  ✗ 第{index}张图片下载失败: {info}")
     if progress_callback:
         progress_callback(0)
     
@@ -1176,32 +1210,43 @@ async def download_image(url, index, folder_name, chapter_num, progress_callback
     }
 
 
-async def download_batch_coroutine(images_to_download, concurrent_limit, progress_callback=None, timeout=10, options=None):
+async def download_batch_coroutine(images_to_download, concurrent_limit, progress_callback=None, timeout=10, options=None, session=None):
     """
     协程模式批量下载图片，控制并发数
     images_to_download: [(url, index, folder_name, chapter_num), ...]
     
-    所有失败都收集返回，最后统一重试
+    所有失败都收集返回，最后统一重试。传入 session 时复用共享连接池；
+    未传入时只为本次批次创建一个临时 session，不再每张图片新建。
     
     Args:
         timeout: 下载超时时间（秒）
     """
-    semaphore = asyncio.Semaphore(concurrent_limit)
+    semaphore = asyncio.Semaphore(max(1, int(concurrent_limit or 1)))
     failed_list = []
+    owned_session = None
+    if session is None:
+        owned_session = _new_download_session(max(1, int(concurrent_limit or 1)), options)
+        session = owned_session
 
     async def download_with_semaphore(url, index, folder_name, chapter_num):
         async with semaphore:
-            failed_info = await download_image(url, index, folder_name, chapter_num, progress_callback, timeout=timeout, options=options)
+            failed_info = await download_image(url, index, folder_name, chapter_num,
+                                               progress_callback, timeout=timeout, options=options,
+                                               session=session)
             if failed_info:
                 failed_list.append(failed_info)
             await asyncio.sleep(0.3)
 
-    tasks = [
-        download_with_semaphore(url, index, folder, chapter_num)
-        for url, index, folder, chapter_num in images_to_download
-    ]
+    try:
+        tasks = [
+            download_with_semaphore(url, index, folder, chapter_num)
+            for url, index, folder, chapter_num in images_to_download
+        ]
 
-    await asyncio.gather(*tasks)
+        await asyncio.gather(*tasks)
+    finally:
+        if owned_session is not None:
+            await _close_download_session(owned_session)
     
     return failed_list
 
@@ -1294,59 +1339,52 @@ def download_batch_thread_only(images_to_download, thread_count=8, progress_call
     return failed_list
 
 
+def _http_batch_concurrency(concurrent_limit, thread_count=1, use_thread_coroutine=True):
+    """Effective HTTP concurrency: keep old concurrent_limit * thread_count semantics."""
+    limit = max(1, int(concurrent_limit or 1))
+    if use_thread_coroutine and int(thread_count or 1) > 1:
+        limit *= max(1, int(thread_count))
+    return limit
+
+
 def download_batch_thread_coroutine(images_to_download, concurrent_limit, thread_count=4, progress_callback=None, timeout=10, options=None):
-    """
-    多线程+协程模式批量下载图片
-    线程数控制章节级并发，协程控制图片级并发
-    images_to_download: [(url, index, folder_name, chapter_num), ...]
-    
-    所有失败都收集返回，最后统一重试
-    
-    Args:
-        timeout: 下载超时时间（秒）
-    """
-    def process_chunk(chunk):
-        """在线程中运行协程下载"""
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
+    """兼容旧同步入口：单个事件循环 + 单个共享 Session，不再每块新建线程/事件循环。"""
+    limit = _http_batch_concurrency(concurrent_limit, thread_count, True)
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    async def run():
+        session = _new_download_session(limit, options)
         try:
-            result = loop.run_until_complete(
-                download_batch_coroutine(chunk, concurrent_limit, progress_callback, timeout=timeout, options=options)
-            )
-            return result
+            return await download_batch_coroutine(images_to_download, limit, progress_callback,
+                                                  timeout=timeout, options=options, session=session)
         finally:
-            loop.close()
+            await _close_download_session(session)
 
-    # 将图片分成thread_count个块
-    chunk_size = max(1, len(images_to_download) // thread_count)
-    chunks = []
-    for i in range(thread_count):
-        start = i * chunk_size
-        end = (i + 1) * chunk_size if i < thread_count - 1 else len(images_to_download)
-        chunks.append(images_to_download[start:end])
+    try:
+        return loop.run_until_complete(run())
+    finally:
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:
+            pass
+        shutdown_executor = getattr(loop, 'shutdown_default_executor', None)
+        if callable(shutdown_executor):
+            try:
+                loop.run_until_complete(shutdown_executor())
+            except Exception:
+                pass
+        loop.close()
 
-    failed_list = []
-    with ThreadPoolExecutor(max_workers=thread_count) as executor:
-        results = executor.map(process_chunk, chunks)
-        for result in results:
-            failed_list.extend(result)
 
-    return failed_list
-
-
-async def download_batch(images_to_download, concurrent_limit, thread_count=4, use_thread_coroutine=True, progress_callback=None, use_thread_only=False, timeout=10, options=None):
+async def download_batch(images_to_download, concurrent_limit, thread_count=4, use_thread_coroutine=True, progress_callback=None, use_thread_only=False, timeout=10, options=None, session=None):
     """
-    批量下载图片，可选择使用纯协程、多线程+协程或纯多线程
-    
-    所有失败都收集返回，最后统一重试
-    
-    Args:
-        use_thread_only: 是否使用纯多线程模式（不使用协程）
-        timeout: 下载超时时间（秒）
+    批量下载图片，可选择使用纯协程或多线程 requests 模式。
+    HTTP 协程模式统一在当前事件循环运行并复用共享 aiohttp Session，不再为每章创建多个线程/事件循环。
     """
     if use_thread_only:
-        # 纯多线程模式
-        loop = asyncio.get_event_loop()
+        # 纯多线程模式（requests）
+        loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             None,
             download_batch_thread_only,
@@ -1356,28 +1394,15 @@ async def download_batch(images_to_download, concurrent_limit, thread_count=4, u
             timeout,
             options
         )
-    elif use_thread_coroutine and thread_count > 1:
-        # 多线程+协程模式
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(
-            None,
-            download_batch_thread_coroutine,
-            images_to_download,
-            concurrent_limit,
-            thread_count,
-            progress_callback,
-            timeout,
-            options
-        )
-    else:
-        # 纯协程模式
-        return await download_batch_coroutine(images_to_download, concurrent_limit, progress_callback, timeout=timeout, options=options)
+    limit = _http_batch_concurrency(concurrent_limit, thread_count, use_thread_coroutine)
+    return await download_batch_coroutine(images_to_download, limit, progress_callback,
+                                          timeout=timeout, options=options, session=session)
 
 
-async def download_chapter_images(herf_list, folder_name, chapter_num, concurrent_limit=3, thread_count=4, use_thread_coroutine=True, progress_callback=None, use_thread_only=False, timeout=10, options=None):
+async def download_chapter_images(herf_list, folder_name, chapter_num, concurrent_limit=3, thread_count=4, use_thread_coroutine=True, progress_callback=None, use_thread_only=False, timeout=10, options=None, session=None):
     """下载单个章节的图片
     
-    所有失败都收集返回，最后统一重试
+    所有失败都收集返回，最后统一重试；传入 session 时在整个任务中复用连接池。
     
     Args:
         timeout: 下载超时时间（秒）
@@ -1389,7 +1414,7 @@ async def download_chapter_images(herf_list, folder_name, chapter_num, concurren
     start_time = time.time()
 
     images_to_download = [(url, i, folder_name, chapter_num) for i, url in enumerate(herf_list, 1)]
-    failed = await download_batch(images_to_download, concurrent_limit, thread_count, use_thread_coroutine, progress_callback, use_thread_only, timeout=timeout, options=options)
+    failed = await download_batch(images_to_download, concurrent_limit, thread_count, use_thread_coroutine, progress_callback, use_thread_only, timeout=timeout, options=options, session=session)
 
     elapsed = time.time() - start_time
     print(f"[章节{chapter_num}] 完成，耗时{elapsed:.1f}秒，失败{len(failed)}张")
@@ -1535,19 +1560,29 @@ async def download_all_chapters(all_chapters_data, comic_name, base_path=None, s
             download_thread_count, options
         )
     else:
-        for chapter_data in all_chapters_data:
-            chapter_num = chapter_data['chapter_num']
-            herf_list = chapter_data['herf_list']
+        # One shared session/connector for the whole job; bounded concurrency in
+        # the current event loop replaces per-chapter thread pools/event loops.
+        session = None
+        try:
+            if all_chapters_data and not use_thread_only:
+                limit = _http_batch_concurrency(concurrent_limit, download_thread_count, use_thread_coroutine)
+                session = _new_download_session(limit, options)
+            for chapter_data in all_chapters_data:
+                chapter_num = chapter_data['chapter_num']
+                herf_list = chapter_data['herf_list']
 
-            if not herf_list:
-                print(f"[章节{chapter_num}] 无图片链接，跳过")
-                continue
+                if not herf_list:
+                    print(f"[章节{chapter_num}] 无图片链接，跳过")
+                    continue
 
-            folder_name = os.path.join(main_folder, chapter_folder_name(chapter_data, options))
-            # 使用协程+多线程下载，收集所有失败
-            failed = await download_chapter_images(herf_list, folder_name, chapter_num, concurrent_limit, download_thread_count, use_thread_coroutine, progress_callback, use_thread_only, timeout=first_timeout, options=options)
-            # 收集所有失败图片
-            all_failed.extend(failed)
+                folder_name = os.path.join(main_folder, chapter_folder_name(chapter_data, options))
+                # 使用协程下载并复用 session，收集所有失败
+                failed = await download_chapter_images(herf_list, folder_name, chapter_num, concurrent_limit, download_thread_count, use_thread_coroutine, progress_callback, use_thread_only, timeout=first_timeout, options=options, session=session)
+                # 收集所有失败图片
+                all_failed.extend(failed)
+        finally:
+            if session is not None:
+                await _close_download_session(session)
 
     total_elapsed = time.time() - total_start
     print(f"\n{'='*50}")

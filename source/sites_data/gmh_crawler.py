@@ -1,6 +1,8 @@
 # 登录要求：无需登录
 # Cookie 支持：不需要 Cookie
-# 登录说明：免登录即可浏览、搜索；章节图片通过浏览器解密，无需登录
+# 登录说明：免登录即可浏览、搜索；章节图片通过公开接口与本地解码获取，无需登录
+import base64
+import json
 import re
 import time
 import threading
@@ -39,8 +41,9 @@ class GmhCrawler(SitePlugin):
     REQUIRES_LOGIN = False
     SUPPORTS_COOKIE_INPUT = False
     # 登录说明：免登录可用；章节图片需要浏览器 JS 解码，无需填写 Cookie
-    LOGIN_NOTE = "免登录可用；章节图片需要浏览器 JS 解码，无需填写 Cookie"
-    NEEDS_BROWSER = True
+    LOGIN_NOTE = "免登录可用"
+    # 全部浏览与下载接口均可通过 HTTP 请求完成，无需浏览器。
+    NEEDS_BROWSER = False
     HOME_MODE = 'recommendations'
     HEALTH_PROBE_KEYWORD = '斗破苍穹'
 
@@ -97,6 +100,12 @@ class GmhCrawler(SitePlugin):
         if isinstance(content, bytes):
             content = content.decode('utf-8', errors='replace')
         return html.fromstring(str(content))
+
+    @staticmethod
+    def _document(content):
+        if isinstance(content, bytes):
+            content = content.decode('utf-8', errors='replace')
+        return html.fromstring(str(content or '<html></html>'))
 
     @staticmethod
     def _node_text(node):
@@ -283,33 +292,110 @@ class GmhCrawler(SitePlugin):
             time.sleep(0.5)
         return []
 
+    _IMAGE_API = 'https://v2.apikk.top/api/v2/chapter/getinfo'
+    _CDN_HOSTS = {2: 'https://c-nd2-1.6wm.top', 'default': 'https://c-nd3-1.6wm.top'}
+    _ALT_ALPHABET = '_-9876543210abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+    _STD_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+
+    def _fetch_html(self, url):
+        fetcher = getattr(self.ctx, 'fetch_html', None)
+        if callable(fetcher):
+            return fetcher(url, mode='http', timeout=20)
+        self.crawler.tab.get(url)
+        return self.crawler.tab.html
+
+    @classmethod
+    def _decode_images_payload(cls, encoded):
+        """Decode the obfuscated chapter image list returned by the public API."""
+        if not isinstance(encoded, str) or not encoded.startswith('J7r') or not encoded.endswith('nQ'):
+            raise BrowseError('PARSE_EMPTY', 'G社章节图片数据格式无效')
+        middle = encoded[3:-2]
+        diff = len(middle) - 5
+        if diff <= 0:
+            raise BrowseError('PARSE_EMPTY', 'G社章节图片数据长度不足')
+        base, rem = divmod(diff, 3)
+        a_len = base + (1 if rem == 2 else 0)
+        b_len = base + (1 if rem else 0)
+        c_len = base
+        seg_a = middle[:a_len]
+        delim_a = middle[a_len:a_len + 2]
+        seg_b = middle[a_len + 2:a_len + 2 + b_len]
+        delim_b = middle[a_len + 2 + b_len:a_len + 2 + b_len + 3]
+        seg_c = middle[a_len + 2 + b_len + 3:]
+        if delim_a != 'kD' or delim_b != 'W4s' or len(seg_c) != c_len:
+            raise BrowseError('PARSE_EMPTY', 'G社章节图片数据分隔符无效')
+        combined = seg_c + seg_a + seg_b
+        chunks = []
+        for start in range(0, len(combined), 7):
+            chunk = combined[start:start + 7]
+            if (start // 7) % 2 == 1:
+                chunk = chunk[::-1]
+            chunks.append(chunk)
+        try:
+            mapped = ''.join(cls._STD_ALPHABET[cls._ALT_ALPHABET.index(ch)] for ch in ''.join(chunks))
+            raw = base64.urlsafe_b64decode(mapped + '=' * ((-len(mapped)) % 4))
+            payload = json.loads(raw.decode('utf-8'))
+        except (ValueError, TypeError, UnicodeDecodeError) as exc:
+            raise BrowseError('PARSE_EMPTY', 'G社章节图片数据解码失败') from exc
+        rows = payload if isinstance(payload, list) else (payload.get('images') if isinstance(payload, dict) else [])
+        parsed = []
+        for index, item in enumerate(rows or [], 1):
+            if isinstance(item, str):
+                url, order = item, index
+            elif isinstance(item, dict):
+                url = item.get('url') or item.get('src') or ''
+                try:
+                    order = int(item.get('order') or index)
+                except (TypeError, ValueError):
+                    order = index
+            else:
+                continue
+            if url:
+                parsed.append((order, str(url)))
+        parsed.sort(key=lambda pair: pair[0])
+        return [url for _order, url in parsed]
+
+    def _fetch_chapter_image_urls(self, chapter_url):
+        document = self._document(self._fetch_html(chapter_url))
+        nodes = document.xpath('//*[@id="chapterContent"]')
+        if not nodes:
+            raise BrowseError('PARSE_EMPTY', 'G社章节页面缺少图片配置')
+        ms = str(nodes[0].get('data-ms') or '').strip()
+        cs = str(nodes[0].get('data-cs') or '').strip()
+        if not ms or not cs:
+            raise BrowseError('PARSE_EMPTY', 'G社章节页面缺少图片参数')
+        api_url = '%s?m=%s&c=%s' % (self._IMAGE_API, ms, cs)
+        try:
+            body = json.loads(self._fetch_html(api_url))
+        except (TypeError, ValueError) as exc:
+            raise BrowseError('PARSE_EMPTY', 'G社章节图片接口返回无效数据') from exc
+        info = ((body.get('data') or {}).get('info') or {}) if isinstance(body, dict) else {}
+        images_obj = info.get('images') or {}
+        if isinstance(images_obj, dict):
+            encoded = images_obj.get('images')
+            try:
+                line = int(images_obj.get('line') or 1)
+            except (TypeError, ValueError):
+                line = 1
+        else:
+            encoded = images_obj
+            line = 1
+        paths = self._decode_images_payload(encoded)
+        if not paths:
+            raise BrowseError('NO_IMAGES', 'G社漫画章节没有可用图片')
+        host = self._CDN_HOSTS.get(line, self._CDN_HOSTS['default'])
+        return [url if url.startswith(('http://', 'https://')) else host + url for url in paths], api_url
+
     def get_chapter_images(self, chapter_ref):
-        """Extract decoded reader images and retain the site's hotlink referer."""
+        """Extract reader images through the public API and retain hotlink referer."""
         chapter_url = self._url_from_ref(chapter_ref)
-        urls = self._browser_chapter_images(chapter_url)
-        if urls is None:
-            document = self._fetch_document(chapter_url)
-            urls = []
-            nodes = document.xpath('//*[@id="chapcontent"]//img')
-            if not nodes:
-                nodes = document.xpath('//main//img | //img')
-            for node in nodes:
-                image_url = self._absolute(chapter_url, node.get('data-src') or node.get('data-path') or node.get('src'))
-                blocked_parts = ('/ad/', 'logo', 'g-mh-lite', 'g-mh-900', '18mh-900', 'monotag', 'mangabuddy.in/18mh')
-                if not image_url or 'data:' in image_url.lower() or any(part in image_url.lower() for part in blocked_parts):
-                    continue
-                if is_normal_url(image_url) and image_url not in urls:
-                    urls.append(image_url)
-            if not urls:
-                raise BrowseError('NO_IMAGES', 'G社章节图片需要浏览器解码（纯 HTTP 页面只有广告占位图）')
+        urls, api_url = self._fetch_chapter_image_urls(chapter_url)
         images = [ImageRef(url=url, referer=self.CONFIG['image_referer'], kind='http',
                            source_urls={'chapter_url': chapter_url, 'image_url': url})
                   for url in urls]
-        if not images:
-            raise BrowseError('NO_IMAGES', 'G社漫画章节没有可用图片')
         return ChapterImages(site_id='gmh', chapter_ref=chapter_ref, images=images,
                              total=len(images), preview_supported=True,
-                             source_urls={'chapter_url': chapter_url,
+                             source_urls={'chapter_url': chapter_url, 'api_url': api_url,
                                           'image_urls': [image.url for image in images]})
 
     def get_cover_image(self, target_comic_tab):

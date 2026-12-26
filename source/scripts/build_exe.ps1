@@ -129,6 +129,14 @@ function Sync-LegalDoc {
     }
 }
 
+function Sync-DownloadLinks {
+    $src = Join-Path $RepoRoot 'download_links.json'
+    if (Test-Path -LiteralPath $src) {
+        Copy-Item -LiteralPath $src -Destination (Join-Path $RepoRoot 'dist\download_links.json') -Force
+        Write-Host '    dist/download_links.json copied'
+    }
+}
+
 function Build-One([string]$label, [string]$specFile, [string]$exeName, [string]$pythonPath, [string]$selfTestName) {
     if (-not (Test-Path -LiteralPath $specFile)) { Fail "缺少 spec 文件: $specFile" }
     if (-not $pythonPath) { Fail "$label 构建环境缺失（未找到 Python 解释器）" }
@@ -145,6 +153,7 @@ function Build-One([string]$label, [string]$specFile, [string]$exeName, [string]
     Sync-SitesData
     Sync-WebDist
     Sync-LegalDoc
+    Sync-DownloadLinks
 
     $selfTestJson = Join-Path $RepoRoot ("dist\{0}" -f $selfTestName)
     if (Test-Path -LiteralPath $selfTestJson) { Remove-Item -LiteralPath $selfTestJson -Force }

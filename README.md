@@ -2,7 +2,7 @@
 
 一个开源、本地运行的漫画浏览与下载桌面工具，采用 **React Web 界面 + Python 本地后端 + Windows 原生窗口 / Edge 应用窗口**，支持插件化站点、在线阅读、多任务下载与每日更新检查。
 
-- 当前版本：**v1.4.13**
+- 当前版本：**v1.4.14**
 - 系统要求：Windows 10 / 11
 - 开源协议：MIT
 - 使用说明与免责声明：[LEGAL.md](LEGAL.md)
@@ -14,7 +14,7 @@
 
 - **现代 Web 界面**：暖纸色/墨色双主题，离线资源打包，无外网字体/CDN；启动时自动最大化并适配窗口缩放。
 - **站点墙与健康状态**：显示站点名称、网址、Request/浏览器模式、平均加载速度、登录要求与健康状态；支持“全部 / 无需登录 / 登录 / 按响应快慢”筛选。
-- **15 个站点、插件化扩展**：11 个 Request 站点 + 4 个浏览器自动化站点；每个站点独立维护，可热加载。
+- **15 个站点、插件化扩展**：14 个 Request 站点 + 1 个浏览器自动化站点；每个站点独立维护，可热加载。
 - **首页推荐 / 搜索 / 分类**：支持站点首页推荐、站内搜索和分类列表，带本地缓存与分页去重。
 - **章节选择与在线预览**：正/倒序、搜索、多选、范围选择、全选；单击选中，双击直接阅读。
 - **软件内阅读器**：章节图片经本地代理输出，支持条漫零间隔、懒加载、预取、上下章切换和单图重试。
@@ -27,14 +27,14 @@
 
 | 站点 | 地址 | 模式 | 需登录 | Cookie | 说明 |
 |---|---|---|---|---|---|
-| 包子漫画 | https://cn.bzmanga.com/classify | Request | 否 | 不需要 | 免登录浏览、搜索与下载公开章节 |
-| 小包子 | https://baozimh.org/ | 浏览器 | 否 | 不需要 | 章节图由页面 JS 解码，无需登录 |
+| 包子漫画 | https://cn.bzmanga.com/classify | Request | 否 | 不需要 | 免登录浏览、搜索与下载公开章节；被源站屏蔽章节自动跳过 |
+| 小包子 | https://baozimh.org/ | Request | 否 | 不需要 | 公开接口获取章节图，无需登录 |
 | 哔哩哔哩漫画 | https://manga.bilibili.com/ | 浏览器 | 是 | 支持 | 付费/受限章节需登录并填写 Cookie |
 | 菠萝包 | https://manhua.sfacg.com/ | Request | 是 | 支持 | 部分章节需登录；详情页受站点改版影响暂不可用 |
 | 拷贝漫画 | https://www.caigle.org/category/ | Request | 否 | 不需要 | 公开章节可浏览、搜索与下载 |
 | 喜漫漫画 | https://www.kutoon.com/ | Request | 是 | 支持 | 免费章节可浏览，会员专享章节需登录并填写 Cookie |
-| G社漫画 | https://m.g-mh.org/ | 浏览器 | 否 | 不需要 | 章节图片由页面 JS 解码 |
-| 好多漫 | https://www.haoduoman.com/ | 浏览器 | 否 | 不需要 | 章节图由页面 JS 解密 |
+| G社漫画 | https://m.g-mh.org/ | Request | 否 | 不需要 | 公开接口获取章节图并本地解码 |
+| 好多漫 | https://www.haoduoman.com/ | Request | 否 | 不需要 | 章节图片参数本地解密获取 |
 | 快看漫画 | https://www.kuaikanmanhua.com/ | Request | 是 | 支持 | 付费/会员章节需登录并填写 Cookie |
 | 漫蛙1–4 | https://www.manwacx.cc/ | Request | 否 | 可选 | 免登录搜索与阅读，受限内容可选填 Cookie |
 | 腾讯动漫 | https://ac.qq.com/ | Request | 是 | 支持 | 付费/VIP 章节需登录并填写 Cookie |
@@ -51,10 +51,11 @@
 - 15 个站点插件：`source/sites_data/`
 - 构建与辅助脚本：`source/scripts/`
 - 依赖清单：`source/requirements*.txt`
+- 下载链接配置示例：`source/download_links.example.json`
 
 > 开源源码目录不包含外部网盘分发链接；安装包与站点资源由应用内分发渠道提供。
 
-- 当前版本：**v1.4.13**
+- 当前版本：**v1.4.14**
 - 支持 Windows 10 / 11 桌面端
 - 开源协议：MIT
 - 使用说明与免责声明：[LEGAL.md](LEGAL.md)
