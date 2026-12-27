@@ -66,6 +66,13 @@ class DownloadRunner:
         except OSError:
             return None
 
+    @staticmethod
+    def _browser_target(settings, site_name):
+        """浏览器渲染下载使用的（站点名, 浏览器路径, Cookie目录）"""
+        from server.browser_status import resolve_browser_path
+        browser_path = str(resolve_browser_path(settings) or settings.get("browser_path") or BROWSER_PATHS.get(settings.get("browser_type", "edge"), BROWSER_PATHS["edge"]))
+        return str(site_name), browser_path, str(paths.cookies_dir(settings))
+
     def _plugin(self, job, settings, site_info, owned_crawlers=None):
         if self.site_crawler_provider:
             return self.site_crawler_provider(job, site_info, settings)
@@ -74,10 +81,8 @@ class DownloadRunner:
         cls = self.registry.get_class(job.site_id)
         config = dict(getattr(cls, "CONFIG", {}) or {})
         site_name = str(getattr(cls, "SITE_NAME", job.site_id))
-        cookies_dir = str(paths.cookies_dir(settings))
         browser_render = (bool(config.get("browser_render")) or config.get("render_mode") == "blob_hook") and bool(getattr(cls, "SITE_NAME", None))
-        from server.browser_status import resolve_browser_path
-        browser_path = str(resolve_browser_path(settings) or settings.get("browser_path") or BROWSER_PATHS.get(settings.get("browser_type", "edge"), BROWSER_PATHS["edge"]))
+        _, browser_path, cookies_dir = self._browser_target(settings, site_name)
         if browser_render:
             headless = True
             if self.browser_pool is not None:
@@ -104,6 +109,62 @@ class DownloadRunner:
         context.cookie_str = self._load_cookie_str(site_name, cookies_dir)
         return cls(context)
 
+    def _extra_browser_plugin(self, plugin, settings, owned_crawlers, timeout=30):
+        """再取一个同站点独立浏览器用于章节分组并行；不可用时返回None"""
+        if self.browser_pool is None or plugin is None:
+            return None
+        site_name = str(getattr(plugin, "SITE_NAME", "") or "")
+        if not site_name:
+            return None
+        _, browser_path, cookies_dir = self._browser_target(settings, site_name)
+        try:
+            lease = self.browser_pool.acquire(site_name, browser_path, cookies_dir, timeout=timeout)
+        except Exception:
+            return None
+        if owned_crawlers is not None:
+            owned_crawlers.append(lease)
+        return lease.crawler.site_crawler
+
+    def _run_parallel_groups(self, func, groups, plugins, comic_folder_name, output_dir, kwargs):
+        """每个浏览器处理一组章节；汇总失败列表，返回 (failed, should_zip)"""
+        os.makedirs(os.path.join(output_dir, comic_folder_name), exist_ok=True)
+        results = [None] * len(groups)
+        errors = []
+        result_lock = threading.Lock()
+
+        def work(index):
+            try:
+                call_kwargs = dict(kwargs)
+                call_kwargs["site_crawler"] = plugins[index]
+                value = self._await(func(groups[index], comic_folder_name, output_dir, **call_kwargs))
+            except BaseException as exc:
+                with result_lock:
+                    errors.append(exc)
+                return
+            with result_lock:
+                results[index] = value
+
+        threads = [threading.Thread(target=work, args=(index,), name="browser-group-%d" % index,
+                                    daemon=True)
+                   for index in range(len(groups))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        if errors:
+            raise errors[0]
+        failed = []
+        should_zip = True
+        for value in results:
+            if not isinstance(value, tuple) or len(value) < 3:
+                raise ValueError("unexpected download result")
+            failed.extend(value[0] or [])
+            should_zip = should_zip and bool(value[2])
+        failed.sort(key=lambda item: (item.get("chapter_num", 0), item.get("image_index", 0))
+                    if isinstance(item, dict) else (0, 0))
+        return failed, should_zip
+
+
     def _options(self, job, settings, plugin):
         config = getattr(plugin, "CONFIG", {}) or {}
         decrypt = config.get("decrypt")
@@ -119,7 +180,7 @@ class DownloadRunner:
                              chapter_folder_naming=settings.get("chapter_folder_naming", "number"),
                              first_timeout=int(settings.get("first_timeout", 8)),
                              retry_timeout=int(settings.get("retry_timeout", 15)),
-                             download_thread_count=int(settings.get("download_thread_count", settings.get("download_threads", 4))),
+                             download_thread_count=int(settings.get("download_thread_count", settings.get("download_threads", 3))),
                              use_thread_only=(bool(settings.get("use_thread_only", False)) or
                                               str(settings.get("download_mode", "")).strip().lower() == "thread_only"),
                              create_zip=bool(settings.get("create_zip", False)))
@@ -288,7 +349,13 @@ class DownloadRunner:
         owned_crawlers = []
         failed = False
         try:
-            return self._run_job_inner(job, manager, cancel_event, owned_crawlers)
+            result = self._run_job_inner(job, manager, cancel_event, owned_crawlers)
+            current = manager.get(job.id) if manager is not None else None
+            job_result = getattr(current, "result", None) or {}
+            if isinstance(job_result, dict) and job_result.get("failed_downloads"):
+                # 有失败图片说明浏览器可能已异常（如页面断开），不要把它放回空闲池复用
+                failed = True
+            return result
         except BaseException:
             failed = True
             raise
@@ -372,6 +439,16 @@ class DownloadRunner:
         browser_render_job = bool((getattr(plugin, "CONFIG", {}) or {}).get("browser_render"))
         render_mode = (getattr(plugin, "CONFIG", {}) or {}).get("render_mode") or (
             "canvas" if browser_render_job else None)
+        # 浏览器渲染站点可用 2 个独立浏览器按章节拆分并行（同一浏览器多标签会因
+        # 后台标签rAF节流卡死，只有独立浏览器进程才能真正并行）
+        parallel_browsers = 1
+        if browser_render_job:
+            try:
+                parallel_browsers = int(settings.get("browser_parallel_downloads", 1) or 1)
+            except (TypeError, ValueError):
+                parallel_browsers = 1
+            parallel_browsers = max(1, min(2, parallel_browsers))
+        extra_plugin = None
         state, resumed = self._load_section_state(manager, job, chunks, output_dir, comic_folder_name)
         self._save_section_state(manager, job.id, state)
         totals = self._state_totals(state)
@@ -406,7 +483,8 @@ class DownloadRunner:
         state_lock = threading.Lock()
         progress_state = {"images_done": totals["completed_images"],
                           "images_total": totals["total_images"],
-                          "chapters_done": totals["completed_chapters"], "log_bucket": -1}
+                          "chapters_done": totals["completed_chapters"], "log_bucket": -1,
+                          "chapter_pages_done": 0, "chapter_pages_total": 0}
         manager.update_progress(job.id, chapters_total=len(chapters),
                                 images_total=totals["total_images"],
                                 images_done=totals["completed_images"],
@@ -423,9 +501,13 @@ class DownloadRunner:
                 elif isinstance(first, dict):
                     downloaded_bytes = int(first.get("size") or first.get("downloaded_bytes") or 0)
             explicit_done = values.pop("images_done", None)
+            done_add = values.pop("images_done_add", None)
             explicit_total = values.pop("images_total", None)
             total_add = values.pop("images_total_add", None)
             count_image = values.pop("count_image", True)
+            log_text = values.pop("log_text", None)
+            page_done = values.pop("chapter_pages_done", None)
+            page_total = values.pop("chapter_pages_total", None)
             chapter_done = values.pop("chapters_done", None)
             chapter_step = values.pop("chapter_step", False)
             values.pop("chapter_num", None)
@@ -444,15 +526,28 @@ class DownloadRunner:
                     progress_state["images_done"] = max(0, int(explicit_done))
                 elif count_image:
                     progress_state["images_done"] += 1
+                if done_add is not None:
+                    # 逐张增量计数（浏览器渲染站点在渲染/捕获每页时立即上报）
+                    progress_state["images_done"] = max(0, progress_state["images_done"] + int(done_add))
                 if progress_state["images_total"] > 0:
                     progress_state["images_done"] = min(progress_state["images_done"], progress_state["images_total"])
                 if chapter_done is not None:
                     progress_state["chapters_done"] = max(0, int(chapter_done))
+                if page_done is not None:
+                    progress_state["chapter_pages_done"] = max(0, int(page_done))
+                if page_total is not None:
+                    progress_state["chapter_pages_total"] = max(0, int(page_total))
                 if chapter_step:
                     progress_state["chapters_done"] = min(len(chapters), progress_state["chapters_done"] + 1)
+                    # 章节完成后清空当前章节页进度，避免百分比多算一章
+                    progress_state["chapter_pages_done"] = 0
+                    progress_state["chapter_pages_total"] = 0
                 payload = dict(values)
                 payload["images_done"] = progress_state["images_done"]
                 payload["images_total"] = progress_state["images_total"]
+                if browser_render_job:
+                    payload["chapter_pages_done"] = progress_state["chapter_pages_done"]
+                    payload["chapter_pages_total"] = progress_state["chapter_pages_total"]
                 if chapter_done is not None or chapter_step or progress_state["chapters_done"]:
                     payload["chapters_done"] = progress_state["chapters_done"]
                 total_now = progress_state["images_total"]
@@ -466,6 +561,8 @@ class DownloadRunner:
                             done_now, total_now, percent,
                             progress_state["chapters_done"], len(chapters))
             manager.update_progress(job.id, downloaded_bytes=downloaded_bytes, **payload)
+            if log_text:
+                manager.append_log(job.id, str(log_text))
             if log_line:
                 manager.append_log(job.id, log_line)
 
@@ -579,9 +676,25 @@ class DownloadRunner:
                 first_timeout=section_options.first_timeout, retry_timeout=section_options.retry_timeout,
                 site_crawler=plugin, options=section_options,
                 write_manifest=False, write_failed_json=False)
+            groups = [section["plan"]]
+            plugins = [plugin]
+            if parallel_browsers > 1 and len(section["plan"]) > 1:
+                if extra_plugin is None:
+                    extra_plugin = self._extra_browser_plugin(plugin, settings, owned_crawlers)
+                    manager.append_log(job.id, "启用双浏览器并行下载：章节交替分给 2 个浏览器"
+                                       if extra_plugin is not None else
+                                       "第二个浏览器暂不可用，改为单浏览器顺序下载")
+                if extra_plugin is not None:
+                    # 交替分章：各浏览器负载更均衡，章节目录互相独立不会乱序
+                    groups = [section["plan"][index::2] for index in range(2)]
+                    plugins = [plugin, extra_plugin]
             try:
-                value = func(section["plan"], comic_folder_name, output_dir, **download_kwargs)
-                section_failed, _, section_should_zip = self._await(value)
+                if len(groups) > 1:
+                    section_failed, section_should_zip = self._run_parallel_groups(
+                        func, groups, plugins, comic_folder_name, output_dir, download_kwargs)
+                else:
+                    value = func(groups[0], comic_folder_name, output_dir, **download_kwargs)
+                    section_failed, _, section_should_zip = self._await(value)
             except JobCancelled:
                 section["status"] = "planned"
                 self._save_section_state(manager, job.id, state)

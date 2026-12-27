@@ -14,7 +14,7 @@ class RenderOptions:
     chapter_folder_naming: str = 'number'
     first_timeout: int = 8
     retry_timeout: int = 15
-    download_thread_count: int = 4
+    download_thread_count: int = 3
     use_thread_only: bool = False
     create_zip: bool = False
 

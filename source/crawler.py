@@ -27,6 +27,46 @@ def _cleanup_stale_profiles(root, prefix='comic_dl_', max_age_seconds=86400):
         pass
 
 
+def kill_orphan_download_browsers():
+    """关闭上次异常退出遗留的调试浏览器，避免占用内存和调试端口。
+
+    只处理同时带 ``--remote-debugging-port`` 与 ``comic_dl_`` 临时配置目录的
+    Chrome/Edge（本程序专用），并且父进程已退出才结束；仍在运行的另一个程序
+    实例所使用的浏览器不会被误杀。
+    """
+    try:
+        import psutil
+    except Exception:
+        return 0
+    killed = 0
+    for proc in psutil.process_iter(['pid', 'name', 'cmdline', 'ppid']):
+        try:
+            name = str(proc.info.get('name') or '').lower()
+            if name not in ('chrome.exe', 'msedge.exe'):
+                continue
+            cmdline = ' '.join(proc.info.get('cmdline') or [])
+            if '--remote-debugging-port' not in cmdline or 'comic_dl_' not in cmdline:
+                continue
+            parent_pid = int(proc.info.get('ppid') or 0)
+            parent_alive = False
+            try:
+                parent = psutil.Process(parent_pid)
+                parent_alive = parent.is_running() and parent.status() != psutil.STATUS_ZOMBIE
+            except psutil.NoSuchProcess:
+                parent_alive = False
+            except psutil.AccessDenied:
+                parent_alive = True
+            if parent_alive:
+                continue
+            proc.kill()
+            killed += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+        except Exception:
+            continue
+    return killed
+
+
 class ComicCrawler:
     def __init__(self, site_name, browser_path, headless=False, cookie_str=None, login_mode=False, cookies_dir=None):
         from DrissionPage import ChromiumOptions, ChromiumPage

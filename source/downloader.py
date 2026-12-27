@@ -1,4 +1,5 @@
 import os
+import re
 import base64
 import asyncio
 import aiohttp
@@ -327,6 +328,28 @@ def _browser_fail_info(chapter_num, index, folder, path, error):
     }
 
 
+_CHAPTER_IMAGE_RE = re.compile(r"^(\d+)\.(?:jpg|jpeg|png|webp|avif|bin)$", re.IGNORECASE)
+
+
+def _chapter_image_indices(folder):
+    """返回章节目录中已保存的页码集合（忽略空文件和封面等非编号文件）。"""
+    pages = set()
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return pages
+    for name in names:
+        match = _CHAPTER_IMAGE_RE.match(name)
+        if not match:
+            continue
+        try:
+            if os.path.getsize(os.path.join(folder, name)) >= 1024:
+                pages.add(int(match.group(1)))
+        except OSError:
+            continue
+    return pages
+
+
 def _browser_extract_chapter_images(chapter_tab, folder_name, chapter_num, img_locator,
                                     progress_callback=None, options=None):
     """在章节页内提取所有图片并保存，返回失败列表"""
@@ -423,6 +446,10 @@ def download_chapters_via_browser(site_crawler, all_chapters_data, comic_name, b
                     failed = future.result()
                 except Exception as e:
                     print(f"章节任务异常: {e}")
+                    if _is_browser_disconnect(e):
+                        for pending in futures:
+                            pending.cancel()
+                        raise
                     failed = []
                 with fail_lock:
                     all_failed.extend(failed)
@@ -584,6 +611,14 @@ def _blob_get_page_info(chapter_tab, page_info_js):
     except Exception:
         pass
     return 0, 0
+
+
+def _is_browser_disconnect(exc):
+    """判断异常是否为浏览器/页面连接断开（此时复用同一浏览器重试没有意义）。"""
+    name = type(exc).__name__.lower()
+    text = str(exc or "")
+    return ("pagedisconnected" in name or "与页面的连接已断开" in text
+            or ("disconnected" in name and "page" in name))
 
 
 def _cdp_real_click(chapter_tab, x_ratio=0.85, y_ratio=0.5):
@@ -755,10 +790,13 @@ def _order_blobs_by_canvas(blobs, ordered_urls):
 
 
 def _blob_extract_and_save(chapter_tab, folder_name, chapter_num, cfg, total_pages,
-                           progress_callback=None, options=None, ordered_urls=None):
+                           progress_callback=None, options=None, ordered_urls=None,
+                           count_images=True):
     """提取已捕获的blob并保存，内容MD5去重（预加载会产生重复候选）
 
     ordered_urls: 翻页遍历时按画面位置记录的可见blob顺序；未提供时回退捕获顺序。
+    count_images: 为False时只在回调中累计字节（图片张数已在渲染阶段逐页上报），
+                  避免同一张图被重复计数。
 
     Returns:
         (failed, saved_count): 缺失页的失败列表、实际保存张数
@@ -808,7 +846,14 @@ def _blob_extract_and_save(chapter_tab, folder_name, chapter_num, cfg, total_pag
             f.write(data)
         print(f"  ✓ 章节{chapter_num} 第{idx}张提取成功 ({len(data)}字节)")
         if progress_callback:
-            progress_callback(len(data))
+            if count_images:
+                progress_callback(len(data))
+            else:
+                meta = {'count_image': False}
+                if idx % 10 == 0:
+                    meta['log_text'] = "第%s章：正在保存第 %d/%d 张图片" % (
+                        chapter_num, idx, len(uniq))
+                _report_progress(progress_callback, len(data), **meta)
 
     # 保存数量不足总页数时登记缺失
     if total_pages > 0 and idx < total_pages:
@@ -816,6 +861,137 @@ def _blob_extract_and_save(chapter_tab, folder_name, chapter_num, cfg, total_pag
             failed.append(_browser_fail_info(chapter_num, i, folder_name,
                                              os.path.join(folder_name, format_image_name(i, '.jpg', options)), 'blob缺失'))
     return failed, idx
+
+
+def _blob_fetch_image_bytes(chapter_tab, url):
+    """读取blob像素数据（含页面尺寸校验），失败返回None"""
+    try:
+        b64 = chapter_tab.run_js(BLOB_FETCH_JS, url)
+    except Exception:
+        return None
+    if not b64:
+        return None
+    try:
+        return base64.b64decode(b64)
+    except (TypeError, ValueError):
+        return None
+
+
+def _blob_discard_page_files(folder_name, page):
+    """删除同页码的其他扩展名旧文件，避免同一页残留多种格式"""
+    try:
+        names = os.listdir(folder_name)
+    except OSError:
+        return
+    for name in names:
+        match = _CHAPTER_IMAGE_RE.match(name)
+        if not match or int(match.group(1)) != int(page):
+            continue
+        try:
+            os.remove(os.path.join(folder_name, name))
+        except OSError:
+            pass
+
+
+def _blob_seek_page(chapter_tab, seek_js, page_info_js, target, attempts=3, wait=3.0):
+    """用阅读器进度条跳到目标页（1-based），返回是否真的到达
+
+    跳页只在阅读器稳定后进行，页码校验通过才算成功：
+    若旧画面还没切换就把可见blob当成目标页保存，会导致整章页码错位。
+    """
+    try:
+        target = int(target)
+    except (TypeError, ValueError):
+        return False
+    for _ in range(max(1, int(attempts))):
+        try:
+            chapter_tab.run_js(seek_js, target)
+        except Exception:
+            return False
+        deadline = time.time() + max(1.0, float(wait))
+        while time.time() < deadline:
+            cur, _total = _blob_get_page_info(chapter_tab, page_info_js)
+            if cur == target:
+                # 页码连续两次读回目标页才算到位，避免跳页后短暂回弹被当成已到达
+                time.sleep(0.6)
+                cur, _total = _blob_get_page_info(chapter_tab, page_info_js)
+                if cur == target:
+                    return True
+                continue
+            time.sleep(0.3)
+        time.sleep(1.0)
+    return False
+
+
+def _blob_page_map(chapter_tab, page_map_js):
+    """按页读取画布上已绘制的blob URL：下标0=第1页，空串表示该页尚未绘制"""
+    try:
+        value = chapter_tab.run_js(page_map_js)
+    except Exception:
+        return []
+    if not isinstance(value, list):
+        return []
+    return [str(item) if item else '' for item in value]
+
+
+def _blob_write_page(chapter_tab, folder_name, chapter_num, page, url, total, options,
+                     saved_pages, saved_urls, progress_callback):
+    """把某一页的blob落盘为对应页码文件，返回是否保存成功"""
+    if not url or page in saved_pages or url in saved_urls:
+        return False
+    data = _blob_fetch_image_bytes(chapter_tab, url)
+    if not data:
+        return False
+    ext = _blob_image_ext(data)
+    _blob_discard_page_files(folder_name, page)
+    atomic_write_bytes(os.path.join(folder_name, format_image_name(page, ext, options)), data)
+    saved_pages.add(page)
+    saved_urls.add(url)
+    print(f"  ✓ 章节{chapter_num} 第{page}/{total}页保存成功 ({len(data)}字节)")
+    if progress_callback:
+        meta = {
+            'count_image': False,
+            'images_done_add': 1,
+            'chapter_pages_done': len([index for index in saved_pages if 1 <= index <= total]),
+            'chapter_pages_total': total,
+        }
+        if len(saved_pages) % 10 == 0:
+            meta['log_text'] = "第%s章：已保存 %d/%d 页" % (chapter_num, len(saved_pages), total)
+        _report_progress(progress_callback, len(data), **meta)
+    return True
+
+
+def _blob_save_mapped_pages(chapter_tab, folder_name, chapter_num, total, page_map_js,
+                            options=None, saved_pages=None, saved_urls=None,
+                            progress_callback=None, wait_page=None, page_wait=15.0):
+    """按画布页码映射保存所有已绘制且缺失的页，返回本次保存张数
+
+    wait_page: 翻页/跳页后先等这一页绘制完成再统一扫描（阅读器会预绘后续页，
+               已绘制页可一次性全部落盘，不必逐页等待）。
+    """
+    saved_pages = saved_pages if saved_pages is not None else set()
+    saved_urls = saved_urls if saved_urls is not None else set()
+    total = int(total or 0)
+    if total <= 0:
+        return 0
+
+    page_map = _blob_page_map(chapter_tab, page_map_js)
+    if wait_page:
+        target = int(wait_page) - 1
+        deadline = time.time() + max(1.0, float(page_wait))
+        while time.time() < deadline:
+            if 0 <= target < len(page_map) and page_map[target]:
+                break
+            time.sleep(0.5)
+            page_map = _blob_page_map(chapter_tab, page_map_js)
+
+    saved = 0
+    for index, url in enumerate(page_map[:total]):
+        page = index + 1
+        if _blob_write_page(chapter_tab, folder_name, chapter_num, page, url, total, options,
+                            saved_pages, saved_urls, progress_callback):
+            saved += 1
+    return saved
 
 
 def _browser_process_chapter_blob(site_crawler, chapter_data, main_folder,
@@ -854,9 +1030,10 @@ def _browser_process_chapter_blob(site_crawler, chapter_data, main_folder,
     stuck_timeout = cfg.get('stuck_timeout', 30)
 
     failed = []
+    saved_count = 0
     max_retries = 2
-    prev_saved = -1
     total_reported = False
+    last_error = None
     for attempt in range(max_retries + 1):
         chapter_tab = None
         try:
@@ -906,6 +1083,42 @@ def _browser_process_chapter_blob(site_crawler, chapter_data, main_folder,
                                  images_total_add=total, chapter_num=chapter_num)
                 total_reported = True
 
+            total = int(total)
+            # 目录里已有完整页码时直接跳过：失败重试不再从头渲染整章
+            existing_pages = _chapter_image_indices(folder_name)
+            missing = [index for index in range(1, total + 1) if index not in existing_pages]
+            if not missing:
+                saved_count = total
+                failed = []
+                _report_progress(progress_callback, 0, count_image=False,
+                                 log_text="第%s章 %s：已存在 %d/%d 张，跳过下载" % (
+                                     chapter_num, chapter_data.get('title') or '', saved_count, total))
+                break
+
+            saved_pages = set(existing_pages)
+            saved_urls = set()
+            last_status_at = 0.0
+
+            def saved_page_count():
+                return len([index for index in saved_pages if 1 <= index <= total])
+
+            def report_status(force_log=False, waiting_page=None):
+                """按已落盘页数上报进度，并定期写状态日志（避免整章渲染期间进度不动）"""
+                nonlocal last_status_at
+                now_ts = time.time()
+                if not force_log and now_ts - last_status_at < 8:
+                    return
+                last_status_at = now_ts
+                done_now = saved_page_count()
+                if waiting_page:
+                    status = "正在等待第 %d/%d 页解密" % (int(waiting_page), total)
+                else:
+                    status = "已保存 %d/%d 页" % (done_now, total)
+                _report_progress(progress_callback, 0, count_image=False,
+                                 log_text="第%s章 %s：%s" % (
+                                     chapter_num, chapter_data.get('title') or '', status),
+                                 chapter_pages_done=done_now, chapter_pages_total=total)
+
             # 诊断翻页箭头是否存在（JS查询可穿透完整渲染树，比CDP DOM浅树可靠）：
             # 新版阅读器可能无.arrow-right或过滤合成事件，提前告警供排查
             try:
@@ -920,22 +1133,49 @@ def _browser_process_chapter_blob(site_crawler, chapter_data, main_folder,
             except Exception:
                 pass
 
-            # 若不在第1页（阅读进度恢复），先回退到第1页
+            first_missing = missing[0]
+            seek_js = cfg.get('seek_page_js') or ''
+            seek_attempts = cfg.get('seek_attempts', 3)
+            seek_wait = cfg.get('seek_wait', 3.0)
+            page_map_js = cfg.get('page_blob_map_js') or ''
+            page_wait = cfg.get('page_save_timeout', 15)
+            if not page_map_js:
+                raise Exception('站点缺少 page_blob_map_js 配置，无法按页码保存图片')
+
+            # 缺页续传：先跳到第一个缺页，避免为补几张图重渲染前面所有页
+            if first_missing > 1 and seek_js:
+                if _blob_seek_page(chapter_tab, seek_js, page_info_js, first_missing,
+                                   attempts=seek_attempts, wait=seek_wait):
+                    cur = first_missing
+                    print(f"[章节{chapter_num}] 断点续传：前 {first_missing - 1} 页已存在，"
+                          f"直接跳到第 {first_missing}/{total} 页继续补下")
+                    _report_progress(progress_callback, 0, count_image=False,
+                                     log_text="第%s章 %s：断点续传，从第 %d/%d 页继续补下" % (
+                                         chapter_num, chapter_data.get('title') or '',
+                                         first_missing, total))
+                else:
+                    print(f"[章节{chapter_num}] 跳页到第 {first_missing} 页失败，回退逐页遍历")
+
+            # 无法跳页/跳页失败时用上一页回退到第一个缺页（首页缺页则回到第1页）
             stuck = 0
-            while cur > 1 and stuck < max_stuck and prev_page_js:
+            while cur > first_missing and stuck < max_stuck and prev_page_js:
                 prev = cur
                 chapter_tab.run_js(prev_page_js)
                 time.sleep(page_interval)
-                cur, total = _blob_get_page_info(chapter_tab, page_info_js)
+                cur, total_now = _blob_get_page_info(chapter_tab, page_info_js)
+                if total_now > 0:
+                    total = int(total_now)
                 stuck = stuck + 1 if cur == prev else 0
 
-            # 记录当前画面顺序（按画布实际位置排序，避免并行预加载导致捕获顺序错乱）
-            ordered_urls = []
-            last_visible = _blob_wait_visible_order(chapter_tab, None, 4.0)
-            if last_visible:
-                _append_blob_order(ordered_urls, last_visible)
+            # 保存当前页及其预绘后续页（画布顺序即页码，已存在页只跳过不串页）
+            if cur >= 1:
+                _blob_save_mapped_pages(
+                    chapter_tab, folder_name, chapter_num, total, page_map_js,
+                    options=options, saved_pages=saved_pages, saved_urls=saved_urls,
+                    progress_callback=progress_callback, wait_page=cur, page_wait=page_wait)
+            report_status(force_log=True)
 
-            # 前翻遍历到末页，触发所有页面解密
+            # 前翻遍历到末页，每翻一页立即保存（断线也不丢已下载页）
             # 停滞超过max_stuck次后切换兜底翻页方式并在停滞点持续等待（下一页可能仍在解密），
             # 单点等待超过stuck_timeout秒才放弃，避免点击暂时失效时整章后段缺页
             stuck = 0
@@ -958,59 +1198,85 @@ def _browser_process_chapter_blob(site_crawler, chapter_data, main_folder,
                 else:
                     chapter_tab.run_js(next_page_js)
                     time.sleep(page_interval)
-                cur, _ = _blob_get_page_info(chapter_tab, page_info_js)
+                cur, total_now = _blob_get_page_info(chapter_tab, page_info_js)
+                if total_now > 0 and int(total_now) != total:
+                    total = int(total_now)
                 if cur == prev:
                     stuck += 1
-                else:
-                    stuck = 0
-                    stuck_waited = 0.0
-                    vis = _blob_wait_visible_order(chapter_tab, last_visible or None, 3.0)
-                    if vis:
-                        _append_blob_order(ordered_urls, vis)
-                        last_visible = vis
-
-            # 到底后尾部页面可能仍在异步解码：停在底部持续等待，
-            # 直到去重大blob数达到总页数才提前退出，否则等满tail_wait秒
-            # （"数量稳定"不可靠：解码未完成时数量同样稳定，会提前误退出）
-            tail_wait = cfg.get('tail_wait', 20)
-            tail_deadline = time.time() + tail_wait
-            tail_min_size = cfg.get('min_blob_size', 30000)
-            tail_js = ("var bs=(window.__captured_blobs||[]);var seen={};var n=0;"
-                       "for(var i=0;i<bs.length;i++){var b=bs[i];"
-                       "if(b.size>=%d&&b.url&&!seen[b.url]){seen[b.url]=1;n++;}}"
-                       "return n;" % tail_min_size)
-            while time.time() < tail_deadline:
-                time.sleep(1.5)
-                try:
-                    n = chapter_tab.run_js(tail_js) or 0
-                except Exception:
-                    n = -1
-                if n >= total:
+                    report_status(waiting_page=max(cur, 1))
+                    continue
+                stuck = 0
+                stuck_waited = 0.0
+                _blob_save_mapped_pages(
+                    chapter_tab, folder_name, chapter_num, total, page_map_js,
+                    options=options, saved_pages=saved_pages, saved_urls=saved_urls,
+                    progress_callback=progress_callback, wait_page=cur, page_wait=page_wait)
+                report_status()
+                if saved_page_count() >= total:
+                    # 阅读器预绘的后续页已全部落盘，不必再翻到末页
                     break
-            time.sleep(2)
 
-            if cur < total:
+            if cur < total and saved_page_count() < total:
                 print(f"[章节{chapter_num}] 翻页停滞于 {cur}/{total}")
 
-            traversal_done = cur >= total
-            failed, saved_count = _blob_extract_and_save(
-                chapter_tab, folder_name, chapter_num, cfg, total, progress_callback,
-                options=options, ordered_urls=ordered_urls)
+            def remaining_pages():
+                return [index for index in range(1, total + 1) if index not in saved_pages]
 
+            # 尾部页面可能仍在异步解码：原地等待并重试保存，不重新遍历整章
+            tail_wait = cfg.get('tail_wait', 20)
+            tail_deadline = time.time() + tail_wait
+            while saved_page_count() < total and time.time() < tail_deadline:
+                remaining = remaining_pages()
+                if not remaining or any(index < total - 1 for index in remaining):
+                    break
+                time.sleep(1.5)
+                _blob_save_mapped_pages(
+                    chapter_tab, folder_name, chapter_num, total, page_map_js,
+                    options=options, saved_pages=saved_pages, saved_urls=saved_urls,
+                    progress_callback=progress_callback, wait_page=remaining[0],
+                    page_wait=min(5, page_wait))
+                report_status(waiting_page=remaining[0])
+
+            # 仍缺页：直接跳到缺页补下（不重渲染整章）；缺页过多时交给下一次尝试
+            remaining = remaining_pages()
+            repair_limit = cfg.get('seek_repair_limit', 10)
+            if remaining and seek_js and len(remaining) <= repair_limit:
+                print(f"[章节{chapter_num}] 缺页 {len(remaining)} 张，跳页补下: {remaining}")
+                for page_index in list(remaining):
+                    if page_index in saved_pages:
+                        continue
+                    if not _blob_seek_page(chapter_tab, seek_js, page_info_js, page_index,
+                                           attempts=seek_attempts, wait=seek_wait):
+                        continue
+                    _blob_save_mapped_pages(
+                        chapter_tab, folder_name, chapter_num, total, page_map_js,
+                        options=options, saved_pages=saved_pages, saved_urls=saved_urls,
+                        progress_callback=progress_callback, wait_page=page_index,
+                        page_wait=page_wait)
+                    report_status(force_log=True)
+
+            remaining = remaining_pages()
+            saved_count = saved_page_count()
+            traversal_done = cur >= total
+            failed = []
+            # 翻页已完整遍历到底且只差最后≤2页：按“尾部占位页”接受，
+            # 与原有容忍一致；其余缺页如实上报，避免静默漏图
+            if remaining and not (traversal_done and all(index > total - 2 for index in remaining)):
+                failed = [
+                    _browser_fail_info(chapter_num, index, folder_name,
+                                       os.path.join(folder_name,
+                                                    format_image_name(index, '.jpg', options)),
+                                       'blob缺失')
+                    for index in remaining
+                ]
+            _report_progress(progress_callback, 0, count_image=False,
+                             chapter_pages_done=saved_count, chapter_pages_total=total)
             if not failed:
                 break
-            # 翻页已完整遍历到底，且解码张数稳定：仅在差距极小（≤2张）时按"尾部
-            # 占位页"接受——真正缺页时差距较大，保持失败列表如实上报，避免静默漏图
-            if traversal_done and saved_count == prev_saved and saved_count > 0 \
-                    and total - saved_count <= 2:
-                print(f"[章节{chapter_num}] 阅读器报{total}页，实际解码{saved_count}张"
-                      f"（差距≤2，尾页占位，非缺图），按{saved_count}张完成")
-                failed = []
-                break
-            prev_saved = saved_count
             if attempt < max_retries:
                 print(f"[章节{chapter_num}] 本次缺失 {len(failed)} 张，重试中...")
         except Exception as e:
+            last_error = e
             print(f"[章节{chapter_num}] 第{attempt + 1}次尝试异常: {e}")
             failed = [_browser_fail_info(chapter_num, 1, folder_name,
                                          os.path.join(folder_name, format_image_name(1, '.jpg')), f'章节提取失败: {e}')]
@@ -1023,6 +1289,13 @@ def _browser_process_chapter_blob(site_crawler, chapter_data, main_folder,
 
     elapsed = time.time() - chapter_start
     print(f"[章节{chapter_num}] 完成，耗时{elapsed:.1f}秒，失败{len(failed)}张")
+    if failed and last_error is not None and _is_browser_disconnect(last_error):
+        # 浏览器已断开：抛出让任务判定失败并丢弃该浏览器，重试时换新的浏览器
+        raise last_error
+    _report_progress(progress_callback, 0, count_image=False,
+                     log_text="第%s章 %s 完成：成功 %d 张，失败 %d 张，耗时 %.1f 秒" % (
+                         chapter_num, chapter_data.get('title') or '', saved_count,
+                         len(failed), elapsed))
     _report_progress(progress_callback, 0, count_image=False, chapter_step=True)
     return failed
 
@@ -1566,7 +1839,7 @@ def save_image_urls_to_json(all_chapters_data, comic_name, base_path=None, optio
     return json_path
 
 
-async def download_all_chapters(all_chapters_data, comic_name, base_path=None, save_json_only=False, concurrent_limit=3, download_thread_count=4, use_thread_coroutine=True, progress_callback=None, max_retries=3, use_thread_only=False, first_timeout=8, retry_timeout=15, site_crawler=None, options=None, write_manifest=True, write_failed_json=True):
+async def download_all_chapters(all_chapters_data, comic_name, base_path=None, save_json_only=False, concurrent_limit=3, download_thread_count=3, use_thread_coroutine=True, progress_callback=None, max_retries=3, use_thread_only=False, first_timeout=8, retry_timeout=15, site_crawler=None, options=None, write_manifest=True, write_failed_json=True):
     """下载所有章节，可选只保存JSON不下载
     
     Args:
@@ -1748,7 +2021,7 @@ def save_failed_json(failed_list, comic_name, base_path=None, site_name=None, re
     return failed_json_path
 
 
-async def download_from_failed_json(json_path, concurrent_limit=3, download_thread_count=4, use_thread_coroutine=True, progress_callback=None, max_retries=3, first_timeout=8, retry_timeout=15, options=None):
+async def download_from_failed_json(json_path, concurrent_limit=3, download_thread_count=3, use_thread_coroutine=True, progress_callback=None, max_retries=3, first_timeout=8, retry_timeout=15, options=None):
     """从失败的JSON文件重新下载图片
     
     Args:

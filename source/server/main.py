@@ -370,6 +370,13 @@ def main(argv=None):  # noqa: BROAD_EXCEPT_OK
             paths.comics_dir().mkdir(parents=True, exist_ok=True)
         except OSError:
             pass
+        try:
+            from crawler import kill_orphan_download_browsers
+            removed = kill_orphan_download_browsers()
+            if removed:
+                LOGGER.info("已清理 %d 个上次遗留的调试浏览器", removed)
+        except Exception:
+            pass
         runtime.prewarm_browsers()
         if args.host == "server":
             print("LOCAL_URL=" + runtime.local_url, flush=True)

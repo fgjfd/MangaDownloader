@@ -71,6 +71,17 @@ class DownloadBrowserPool:
     def _key(site_name, browser_path, cookies_dir):
         return (str(site_name), str(browser_path), str(cookies_dir))
 
+    @staticmethod
+    def _crawler_alive(crawler):
+        """确认复用的浏览器会话仍可用，避免把已断开的页面交给新任务。"""
+        page = getattr(crawler, "page", None)
+        if page is None:
+            return False
+        try:
+            return bool(page.run_js("return 1", timeout=3))
+        except Exception:
+            return False
+
     def _prune_expired_locked(self, now):
         expired = []
         keep = []
@@ -130,6 +141,10 @@ class DownloadBrowserPool:
                 for index, entry in enumerate(self._idle):
                     if entry["key"] == key:
                         self._idle.pop(index)
+                        if not self._crawler_alive(entry["crawler"]):
+                            # 页面已断开的浏览器直接丢弃，重新启动一个新的
+                            _close_crawler(entry["crawler"])
+                            continue
                         self._leases += 1
                         return BrowserLease(self, key, entry["crawler"])
                 if self._total_locked() < self._max_browsers:

@@ -12,7 +12,7 @@ from server.paths import app_dir
 LOGGER = logging.getLogger(__name__)
 DEFAULT_UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/fgjfd/MangaDownloader/main/update.json"
 DEFAULTS = {
-    "max_tabs": 5, "download_threads": 4, "download_mode": "coroutine",
+    "max_tabs": 5, "download_threads": 3, "download_mode": "coroutine",
     "first_timeout": 8, "retry_timeout": 15, "browser_type": "edge",
     "browser_mode": "headless", "browser_path": BROWSER_PATHS["edge"],
     "create_zip": False, "image_name_padding": 3, "chapter_folder_naming": "number",
@@ -20,8 +20,9 @@ DEFAULTS = {
     "theme": "system", "media_cache_max_mb": 512, "window_host": "auto",
     "health_check_threads": 2, "update_manifest_url": DEFAULT_UPDATE_MANIFEST_URL,
     "image_proxy_concurrency": 8, "max_concurrent_jobs": 2, "show_images": "on",
+    "browser_parallel_downloads": 1,
 }
-INT_FIELDS = {"max_tabs", "download_threads", "first_timeout", "retry_timeout", "image_name_padding", "media_cache_max_mb", "health_check_threads", "image_proxy_concurrency", "max_concurrent_jobs"}
+INT_FIELDS = {"max_tabs", "download_threads", "first_timeout", "retry_timeout", "image_name_padding", "media_cache_max_mb", "health_check_threads", "image_proxy_concurrency", "max_concurrent_jobs", "browser_parallel_downloads"}
 ENUMS = {
     "download_mode": ("coroutine", "thread_only"), "browser_type": ("edge", "chrome"),
     "browser_mode": ("headed", "headless"), "chapter_folder_naming": ("number", "title", "title_only"),
@@ -82,8 +83,11 @@ class ConfigStore:
             raise ValueError("invalid range")
         if key == "max_concurrent_jobs" and value > 8:
             raise ValueError("invalid range")
-        if key == "download_threads" and value > 4:
-            # 下载线程上限 4：过高并发容易被站点限流/封 IP
+        if key == "browser_parallel_downloads" and value not in (1, 2):
+            # 浏览器渲染下载最多同时用 2 个独立浏览器（再多内存/站点限流风险高）
+            raise ValueError("invalid range")
+        if key == "download_threads" and value > 3:
+            # 下载线程上限 3：过高并发容易被站点限流/封 IP
             raise ValueError("invalid range")
         return value
 

@@ -276,10 +276,18 @@ class JobManager:
             done = progress.get("images_done", 0) or 0
             chapters_total = progress.get("chapters_total", 0) or 0
             chapters_done = progress.get("chapters_done", 0) or 0
+            page_total = progress.get("chapter_pages_total", 0) or 0
+            page_done = progress.get("chapter_pages_done", 0) or 0
             if total:
                 progress["percent"] = 10.0 + 80.0 * min(1.0, float(done) / total)
             elif progress.get("chapters_total"):
-                progress["percent"] = 10.0 + 80.0 * min(1.0, float(progress.get("chapters_done", 0)) / progress["chapters_total"])
+                chapters_total_int = max(1, int(progress["chapters_total"]))
+                # 浏览器渲染站点总页数未知：用当前章节的翻页进度让百分比在章内也持续前进
+                fraction = 0.0
+                if page_total > 0 and page_done > 0 and chapters_done < chapters_total_int:
+                    fraction = min(1.0, float(page_done) / float(page_total))
+                progress["percent"] = 10.0 + 80.0 * min(
+                    1.0, (float(chapters_done) + fraction) / chapters_total_int)
             started = self._eta_started.setdefault(job_id, now)
             elapsed_total = now - started
             if total > 0 and done >= total:
@@ -289,10 +297,19 @@ class JobManager:
                 # completed image instead of noisy per-callback byte speed.
                 seconds_per_image = elapsed_total / float(done)
                 progress["eta_seconds"] = round((total - done) * seconds_per_image, 1)
-            elif not total and chapters_total and 0 < chapters_done < chapters_total and elapsed_total > 0:
-                # 浏览器渲染站点（如图片加密）总页数运行时才知道，只能按章节估时
-                seconds_per_chapter = elapsed_total / float(chapters_done)
-                progress["eta_seconds"] = round((chapters_total - chapters_done) * seconds_per_chapter, 1)
+            elif not total and chapters_total and elapsed_total > 0:
+                if chapters_done == 0 and page_total > page_done > 0:
+                    # 首章没有章节耗时数据时，按当前章节页速估算整单剩余时间
+                    seconds_per_page = elapsed_total / float(page_done)
+                    remaining_pages = ((page_total - page_done)
+                                       + max(0, chapters_total - 1) * page_total)
+                    progress["eta_seconds"] = round(remaining_pages * seconds_per_page, 1)
+                elif 0 < chapters_done < chapters_total:
+                    # 浏览器渲染站点（如图片加密）总页数运行时才知道，按章节估时
+                    seconds_per_chapter = elapsed_total / float(chapters_done)
+                    progress["eta_seconds"] = round((chapters_total - chapters_done) * seconds_per_chapter, 1)
+                else:
+                    progress["eta_seconds"] = None
             else:
                 progress["eta_seconds"] = None
             values = current.to_dict()
@@ -484,6 +501,10 @@ class JobManager:
         result = job.result if isinstance(job.result, dict) else {}
         if job.status not in ("failed", "completed") or not result.get("failed_json_path"):
             raise ValueError("only jobs with failed images can be retried")
+        if str(result.get("render_mode") or "").strip():
+            # 浏览器渲染站点的失败条目是整章级伪条目（url 为空），不能按单图 HTTP 重试，
+            # 改为只把失败章节重新走一遍完整的浏览器渲染下载流程
+            return self._retry_browser_chapters(job, result)
         with self._lock:
             self._cancel[job_id] = threading.Event()
             self._clear_runtime_progress(job_id)
@@ -495,6 +516,49 @@ class JobManager:
             values["progress"] = self._queued_progress(job)
             self._jobs[job_id] = JobState.from_dict(values)
         return self._enqueue_existing(job_id, self._jobs[job_id])
+
+    def _retry_browser_chapters(self, job, result):
+        """浏览器渲染任务重试：仅重新下载失败章节，并清空旧结果走完整下载流程。"""
+        failed = result.get("failed_downloads")
+        failed_indexes = set()
+        if isinstance(failed, list):
+            for item in failed:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    failed_indexes.add(int(item.get("chapter_num")))
+                except (TypeError, ValueError):
+                    continue
+        chapters = [dict(item) for item in (job.chapters or []) if isinstance(item, dict)]
+        selected = []
+        if failed_indexes:
+            for item in chapters:
+                try:
+                    if int(item.get("index") or 0) in failed_indexes:
+                        selected.append(item)
+                except (TypeError, ValueError):
+                    continue
+        refs = [str(item.get("chapter_ref")) for item in selected if item.get("chapter_ref")]
+        if not refs:
+            # 无法定位失败章节时退回原始章节列表，保证任务仍可继续
+            refs = list(job.chapter_refs)
+            selected = chapters
+        with self._lock:
+            self._cancel[job.id] = threading.Event()
+            self._clear_runtime_progress(job.id)
+            values = job.to_dict()
+            options = dict(job.options)
+            options.pop("_retry", None)
+            values.update(status="queued", error=None, started_at=None, finished_at=None,
+                          result=None, chapter_refs=refs,
+                          chapters=selected or list(job.chapters or []), options=options)
+            values["progress"] = {
+                "phase": "queued", "chapters_total": len(refs), "chapters_done": 0,
+                "images_total": 0, "images_done": 0, "bytes_done": 0,
+                "speed_bps": 0.0, "percent": 0.0, "eta_seconds": None,
+            }
+            self._jobs[job.id] = JobState.from_dict(values)
+        return self._enqueue_existing(job.id, self._jobs[job.id])
 
     def redownload(self, job_id):
         """Re-run a failed job from scratch using its original chapter selection."""

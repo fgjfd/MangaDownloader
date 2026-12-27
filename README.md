@@ -93,7 +93,8 @@ powershell -ExecutionPolicy Bypass -File scripts/build_exe.ps1 -Target win10 `
 ## 版本与更新
 
 - 软件每天自动检查一次 `update.json`；发现新版本后界面会被强制更新提示覆盖，下载并覆盖安装最新完整版后才能继续使用；设置页“检查更新”也会显示版本信息与下载入口。
-- 下载线程上限为 4，避免并发过高触发站点限流。
+- 下载线程上限为 3，避免并发过高触发站点限流。
+- 浏览器渲染下载（图片加密站点）可在设置中选择 1–2 个独立浏览器按章节并行下载；中断或失败重试会记录页码，只跳转补下缺失页，不重新下载整章。
 - 完整包与站点资源的下载链接保存在程序同级的 `download_links.json` 中，可直接修改该文件，无需重新打包；格式可参考 `download_links.example.json`。
 - 覆盖安装前请退出软件，并保留 `cookies/`、`config.json`、`download_links.json`、`data/` 与漫画下载目录（默认程序目录下的「漫画」文件夹）。
 
