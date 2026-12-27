@@ -413,6 +413,16 @@ def _authenticated(request: web.Request, token: str) -> bool:
     return bool(supplied and secrets.compare_digest(str(supplied), token))
 
 
+def _command_text(value: Any) -> str:
+    """子进程输出统一转文本，兼容 bytes 和被插件改写成文本模式的 str。"""
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return value.decode(locale.getpreferredencoding(False) or "utf-8", errors="replace")
+    return str(value or "")
+
+
 def _normalize_picked_folder(value: Any) -> Optional[str]:
     """Normalize a folder-picker result while preserving nested directories."""
     text = str(value or "").strip().strip('"').strip("'")
@@ -423,6 +433,18 @@ def _normalize_picked_folder(value: Any) -> Optional[str]:
         return os.path.normpath(text) or None
     except (OSError, ValueError):
         return text or None
+
+
+def _cache_file_count(root: Any) -> int:
+    if root is None:
+        return 0
+    try:
+        path = Path(str(root))
+        if not path.is_dir():
+            return 0
+        return sum(1 for item in path.rglob("*.json") if item.is_file())
+    except (OSError, TypeError, ValueError):
+        return 0
 
 
 def _safe_file(root: Path, tail: str) -> Optional[Path]:
@@ -764,11 +786,14 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
 
     async def search(request: web.Request) -> web.Response:
         site_id = request.match_info["site_id"]
-        _require_site(services, site_id)
+        site_info = _require_site(services, site_id)
         query = request.query.get("q", "").strip()
         if not query:
             raise APIError(400, "INVALID_REQUEST", "q不能为空")
-        result = await _call_site(services, site_id, "search_comics", query, int(request.query.get("page", "1")))
+        # 浏览器站点首个请求要启动无头浏览器（登录态页面更慢），30 秒容易误判超时
+        timeout = 60 if getattr(site_info, "needs_browser", False) else 30
+        result = await _call_site(services, site_id, "search_comics", query,
+                                  int(request.query.get("page", "1")), timeout=timeout)
         return web.json_response(_attach_page(services, _model(result, PageResult)))
 
     async def comic(request: web.Request) -> web.Response:
@@ -872,7 +897,9 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
             raise APIError(400, "INVALID_REQUEST", "存在不属于该漫画的章节")
         options = dict(body.get("options") or {})
         site_info = _info(_svc(services, "registry"), site_id)
-        options.update({"chapters": [chapters[ref] for ref in chapter_refs], "site_name": getattr(site_info, "name", site_id), "comic_title": detail_data.get("title", comic_ref)})
+        site_config = getattr(_svc(services, "registry").get_class(site_id), "CONFIG", {}) or {}
+        options.update({"chapters": [chapters[ref] for ref in chapter_refs], "site_name": getattr(site_info, "name", site_id), "comic_title": detail_data.get("title", comic_ref),
+                        "browser_render": bool(site_config.get("browser_render")) or site_config.get("render_mode") == "blob_hook"})
         cover = detail_data.get("cover")
         image_service = _svc(services, "image_service")
         if cover and image_service:
@@ -982,6 +1009,7 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
                 "inspect_page": {"method": "POST", "path": "/api/ai/browser/inspect", "body": {"url": "https://example.com/", "headless": True, "wait_ms": 1200, "wait_for": "", "scroll": 0, "html_path": "", "screenshot_path": "", "keep_open_ms": 0}, "description": "Automatically open Chromium to inspect a page structure and optionally save HTML/screenshot."},
                 "health_check": {"method": "POST", "path": "/api/health/check", "body": {"site_id": "optional"}},
                 "health_status": {"method": "GET", "path": "/api/health/check/status"},
+                "clear_cache": {"method": "POST", "path": "/api/system/clear-cache", "description": "Clear media and catalog caches without touching cookies, settings, jobs, or downloads."},
             },
         })
 
@@ -1442,17 +1470,41 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
         env = dict(os.environ)
         env["COMIC_PICK_INITIAL"] = initial
         completed = subprocess.run(command, capture_output=True, timeout=300, creationflags=flags, env=env)
-        raw = completed.stdout or b""
-        try:
-            text = raw.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            text = raw.decode(locale.getpreferredencoding(False) or "utf-8", errors="replace")
-        path = _normalize_picked_folder(text)
+        path = _normalize_picked_folder(_command_text(completed.stdout))
         if completed.returncode != 0 and not path:
-            detail = (completed.stderr or b"").decode("utf-8", errors="replace").strip()
+            detail = _command_text(completed.stderr).strip()
             LOGGER.warning("folder picker failed: %s", detail[:300])
             raise APIError(500, "PICKER_FAILED", "选择目录失败")
         return web.json_response({"path": path})
+
+    async def clear_cache(request: web.Request) -> web.Response:
+        media_cache = _svc(services, "media_cache")
+        catalog_store = _svc(services, "catalog_store")
+        media_bytes_before = 0
+        if media_cache is not None and hasattr(media_cache, "total_bytes"):
+            try:
+                media_bytes_before = int(media_cache.total_bytes() or 0)
+            except (TypeError, ValueError, OSError):
+                media_bytes_before = 0
+        catalog_entries = _cache_file_count(getattr(catalog_store, "root", None))
+        try:
+            if media_cache is not None and hasattr(media_cache, "clear"):
+                media_cache.clear()
+            if catalog_store is not None and hasattr(catalog_store, "clear"):
+                catalog_store.clear()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise APIError(500, "CLEAR_CACHE_FAILED", "清除缓存失败: %s" % exc) from exc
+        media_bytes_after = 0
+        if media_cache is not None and hasattr(media_cache, "total_bytes"):
+            try:
+                media_bytes_after = int(media_cache.total_bytes() or 0)
+            except (TypeError, ValueError, OSError):
+                media_bytes_after = 0
+        return web.json_response({
+            "ok": True,
+            "media_bytes": max(0, media_bytes_before - media_bytes_after),
+            "catalog_entries": catalog_entries,
+        })
 
     async def open_external(request: web.Request) -> web.Response:
         body = await _json_body(request)
@@ -1540,6 +1592,7 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
     app.router.add_post("/api/health/check", health_check)
     app.router.add_get("/api/health/check/status", health_check_status)
     app.router.add_post("/api/system/pick-folder", pick_folder)
+    app.router.add_post("/api/system/clear-cache", clear_cache)
     app.router.add_post("/api/system/open-external", open_external)
     app.router.add_get("/api/update/daily", update_daily)
     app.router.add_post("/api/update/check", update_check)

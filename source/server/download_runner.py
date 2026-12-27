@@ -111,7 +111,9 @@ class DownloadRunner:
         if decrypt:
             from server.decrypt import build_decryptor
             decryptor = build_decryptor(decrypt, plugin=plugin)
-        return RenderOptions(image_referer=config.get("image_referer"), decrypt=decryptor,
+        return RenderOptions(image_referer=config.get("image_referer"),
+                             image_hosts=tuple(config.get("image_sources") or config.get("image_hosts") or ()),
+                             decrypt=decryptor,
                              image_ext=(decrypt or {}).get("ext", "jpg"),
                              name_padding=int(settings.get("name_padding", settings.get("image_name_padding", 0))),
                              chapter_folder_naming=settings.get("chapter_folder_naming", "number"),
@@ -425,7 +427,13 @@ class DownloadRunner:
             total_add = values.pop("images_total_add", None)
             count_image = values.pop("count_image", True)
             chapter_done = values.pop("chapters_done", None)
+            chapter_step = values.pop("chapter_step", False)
             values.pop("chapter_num", None)
+            if browser_render_job:
+                # 浏览器渲染站点的总页数只有逐章打开才知道，累加进“总图片数”会让
+                # 进度条长期停在 90%~100%；这里只累计已处理张数，百分比按章节走
+                explicit_total = None
+                total_add = None
             log_line = None
             with state_lock:
                 if explicit_total is not None:
@@ -440,10 +448,12 @@ class DownloadRunner:
                     progress_state["images_done"] = min(progress_state["images_done"], progress_state["images_total"])
                 if chapter_done is not None:
                     progress_state["chapters_done"] = max(0, int(chapter_done))
+                if chapter_step:
+                    progress_state["chapters_done"] = min(len(chapters), progress_state["chapters_done"] + 1)
                 payload = dict(values)
                 payload["images_done"] = progress_state["images_done"]
                 payload["images_total"] = progress_state["images_total"]
-                if chapter_done is not None or progress_state["chapters_done"]:
+                if chapter_done is not None or chapter_step or progress_state["chapters_done"]:
                     payload["chapters_done"] = progress_state["chapters_done"]
                 total_now = progress_state["images_total"]
                 done_now = progress_state["images_done"]

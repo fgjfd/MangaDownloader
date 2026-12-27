@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
   构建「通用漫画下载器」Windows EXE（Win10/11 主构建 / Win7 兼容构建）。

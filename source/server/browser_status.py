@@ -11,6 +11,20 @@ _KNOWN_NAMES = {
     "chrome": ("chrome.exe", "chrome", "google-chrome"),
 }
 
+# Chrome/Edge 常见安装位置（默认路径之外，兼容 32 位目录与仅当前用户安装）
+_EXTRA_PATHS = {
+    "chrome": (
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe",
+    ),
+    "edge": (
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe",
+    ),
+}
+
 
 def _normalized(path):
     text = str(path or "").strip().strip('"')
@@ -50,8 +64,34 @@ def _which_browser(kind):
     return None
 
 
+def _registry_browser(kind):
+    """从注册表 App Paths 读取浏览器真实安装路径（Chrome 常不在 PATH 里）。"""
+    try:
+        import winreg
+    except ImportError:
+        return None
+    name = "chrome.exe" if kind == "chrome" else "msedge.exe"
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            with winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\\" + name) as key:
+                value, _kind = winreg.QueryValueEx(key, "")
+        except OSError:
+            continue
+        path = _existing_file(str(value or "").strip().strip('"'))
+        if path:
+            return path
+    return None
+
+
 def _available_browser(kind):
     path = _existing_file(BROWSER_PATHS.get(kind))
+    if path:
+        return path
+    for candidate in _EXTRA_PATHS.get(kind, ()):
+        path = _existing_file(os.path.expandvars(candidate))
+        if path:
+            return path
+    path = _registry_browser(kind)
     if path:
         return path
     return _existing_file(_which_browser(kind))

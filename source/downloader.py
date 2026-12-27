@@ -10,6 +10,7 @@ import shutil
 import threading
 import requests
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
 import winreg
 
 from server.decrypt import build_decryptor as build_render_decryptor, decrypt_bytes
@@ -226,6 +227,30 @@ def _build_download_headers(options=None):
     if referer:
         headers['Referer'] = referer
     return headers
+
+
+def _image_mirror_hosts(options):
+    """站点声明的图片镜像域名（源站图片域名失效时按同样路径改写重试）。"""
+    hosts = getattr(options, 'image_hosts', None) if options is not None else None
+    return [str(item).rstrip('/') for item in (hosts or ()) if item]
+
+
+def _swap_image_host(url, base):
+    """把图片URL的协议+域名换成镜像域名，保留路径与查询串。"""
+    parts = urlsplit(url)
+    suffix = parts.path or '/'
+    if parts.query:
+        suffix += '?' + parts.query
+    return base + suffix
+
+
+def _is_host_failure(info):
+    """判断失败是否可能由源站图片域名/网络导致（404 之类路径错误不值得换域名）。"""
+    text = str(info).lower()
+    if '状态码4' in text or 'status code 4' in text:
+        return False
+    return ('服务端错误' in text or '状态码5' in text or 'ssl' in text or 'connect' in text
+            or '超时' in text or 'timeout' in text or 'reset' in text or 'closed' in text)
 
 
 # ==================== 浏览器渲染下载（适用于图片加密、HTTP直下无效的站点） ====================
@@ -505,6 +530,7 @@ def _browser_process_chapter(site_crawler, chapter_data, main_folder, img_locato
         with fail_lock:
             print(f"[章节{chapter_num}] {len(failed)}张失败已登记")
 
+    _report_progress(progress_callback, 0, count_image=False, chapter_step=True)
     return failed
 
 
@@ -997,6 +1023,7 @@ def _browser_process_chapter_blob(site_crawler, chapter_data, main_folder,
 
     elapsed = time.time() - chapter_start
     print(f"[章节{chapter_num}] 完成，耗时{elapsed:.1f}秒，失败{len(failed)}张")
+    _report_progress(progress_callback, 0, count_image=False, chapter_step=True)
     return failed
 
 
@@ -1063,7 +1090,31 @@ async def _close_download_session(session):
 
 
 async def download_with_session(session, url, file_path, timeout=10, proxy=None, options=None):
-    """Download one image with a shared aiohttp session (5xx retries direct once)."""
+    """Download one image with a shared aiohttp session (5xx retries direct once).
+
+    源站图片域名失效（如 Cloudflare 525）时，按站点声明的镜像域名改写重试。
+    """
+    success, info = await _download_with_session_once(session, url, file_path, timeout=timeout,
+                                                      proxy=proxy, options=options)
+    if success or not _is_host_failure(info):
+        return success, info
+    origin_host = urlsplit(url).netloc
+    for base in _image_mirror_hosts(options):
+        if urlsplit(base).netloc == origin_host:
+            continue
+        mirror_url = _swap_image_host(url, base)
+        if mirror_url == url:
+            continue
+        success, mirror_info = await _download_with_session_once(
+            session, mirror_url, file_path, timeout=timeout, proxy=proxy, options=options)
+        if success:
+            print(f"  ↪ 源站图片域名失败，已改用镜像 {base} 下载成功")
+            return success, mirror_info
+        info = mirror_info
+    return False, info
+
+
+async def _download_with_session_once(session, url, file_path, timeout=10, proxy=None, options=None):
     active_proxy = get_active_proxy()
     proxy_url = proxy or (active_proxy.get('https') if active_proxy else None)
     attempts = [proxy_url, None] if proxy_url else [None]
@@ -1129,7 +1180,27 @@ async def download_with_aiohttp(url, file_path, timeout=10, proxy=None, options=
 
 
 def download_with_requests(url, file_path, timeout=10, proxy=None, options=None):
-    """使用requests下载（同步，代理返回5xx时自动直连重试一次）"""
+    """使用requests下载（同步，代理返回5xx时自动直连重试一次；源站图片域名失效时改写镜像域名重试）"""
+    success, info = _download_with_requests_once(url, file_path, timeout=timeout, proxy=proxy, options=options)
+    if success or not _is_host_failure(info):
+        return success, info
+    origin_host = urlsplit(url).netloc
+    for base in _image_mirror_hosts(options):
+        if urlsplit(base).netloc == origin_host:
+            continue
+        mirror_url = _swap_image_host(url, base)
+        if mirror_url == url:
+            continue
+        success, mirror_info = _download_with_requests_once(
+            mirror_url, file_path, timeout=timeout, proxy=proxy, options=options)
+        if success:
+            print(f"  ↪ 源站图片域名失败，已改用镜像 {base} 下载成功")
+            return success, mirror_info
+        info = mirror_info
+    return False, info
+
+
+def _download_with_requests_once(url, file_path, timeout=10, proxy=None, options=None):
     # 使用传入的代理或全局代理（惰性检测）
     proxies = proxy or get_active_proxy()
     attempts = [proxies, {'http': None, 'https': None}] if proxies else [None]
@@ -1261,6 +1332,9 @@ def retry_failed_batch(failed_list, progress_callback=None, max_workers=8, timeo
         max_workers: 最大线程数
         timeout: 下载超时时间（秒）
     """
+    # 通知界面进入“重试失败图片”阶段：此时图片计数已满，不能再显示成“预计剩余计算中”
+    _report_progress(progress_callback, 0, phase='retrying', count_image=False)
+
     def retry_single(img_info):
         url = img_info['url']
         file_path = img_info['path']

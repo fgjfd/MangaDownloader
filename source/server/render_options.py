@@ -6,6 +6,7 @@ class RenderOptions:
     """Per-download rendering and transport settings."""
 
     image_referer: str = None
+    image_hosts: tuple = ()
     decrypt: dict = None
     decrypt_map: dict = None
     image_ext: str = 'jpg'

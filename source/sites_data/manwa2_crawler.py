@@ -10,6 +10,7 @@ import requests
 from utils import is_normal_url
 from downloader import get_system_proxy
 from server.plugin_base import BrowseError, SitePlugin
+from server.refs import decode_ref
 from server.models import ChapterImages, ChapterRef, ComicDetail, ComicSummary, ImageRef, PageResult
 
 try:
@@ -50,8 +51,8 @@ class Manwa2Crawler(SitePlugin):
     ]
     CATEGORY_CONFIG = {'mode': 'http', 'link_contains': ['/comic/'], 'exclude_contains': ['/comic/image/'], 'scroll_times': 1}
     REQUIRES_LOGIN = False
-    SUPPORTS_COOKIE_INPUT = True
-    LOGIN_NOTE = "无需登录搜索与阅读；可选填 Cookie"
+    SUPPORTS_COOKIE_INPUT = False
+    LOGIN_NOTE = "无需登录，可直接搜索与阅读"
     NEEDS_BROWSER = False
     HEALTH_PROBE_KEYWORD = '斗破'
     HOME_MODE = 'search_only'
@@ -95,6 +96,10 @@ class Manwa2Crawler(SitePlugin):
 
     # 可用 API 线路
     API_BASES = ['https://www.manwacx.cc']
+
+    # 图片域名镜像：API 下发的图片域名可能 SSL 失效（HTTP 525/连接重置），
+    # 下载器会按同样路径改写域名后重试
+    CONFIG['image_sources'] = IMAGE_SOURCES
 
     def __init__(self, crawler):
         super().__init__(crawler)
@@ -224,13 +229,23 @@ class Manwa2Crawler(SitePlugin):
         return PageResult(site_id=self._site_id(), items=summaries, page=1, has_more=False, total=data.get('data', {}).get('total'), source_url=search_url, source_urls={'search_url': search_url})
 
     def _comic_id(self, comic_ref):
-        """Normalize an id, comic path, or comic URL to a numeric id."""
+        """Normalize an id, comic path, comic URL, or encoded ref to a numeric id."""
         value = unquote(str(comic_ref)).strip()
         match = re.search(r'/comic/(\d+)', value)
         if match:
             return match.group(1)
         if re.fullmatch(r'\d+', value):
             return value
+        # 分类页等入口下发的引用是 base64 编码的详情页地址
+        try:
+            decoded = unquote(decode_ref(value)).strip()
+        except ValueError:
+            decoded = ''
+        match = re.search(r'/comic/(\d+)', decoded)
+        if match:
+            return match.group(1)
+        if re.fullmatch(r'\d+', decoded):
+            return decoded
         raise BrowseError('INVALID_REF', '漫画引用必须包含数字 ID')
 
     def get_comic_detail(self, comic_ref):

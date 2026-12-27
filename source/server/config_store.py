@@ -82,6 +82,9 @@ class ConfigStore:
             raise ValueError("invalid range")
         if key == "max_concurrent_jobs" and value > 8:
             raise ValueError("invalid range")
+        if key == "download_threads" and value > 4:
+            # 下载线程上限 4：过高并发容易被站点限流/封 IP
+            raise ValueError("invalid range")
         return value
 
     def save(self, patch: Dict[str, Any]) -> Dict[str, Any]:

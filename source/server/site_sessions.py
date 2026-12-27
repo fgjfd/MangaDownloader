@@ -179,6 +179,26 @@ class BrowserPluginContext(PluginContext):
         return self.tab.html
 
 
+_DISCONNECT_ERROR_NAMES = frozenset((
+    "PageDisconnectedError", "PageClosedError", "BrowserConnectError",
+    "TargetNotFoundError", "ContextLostError",
+))
+
+
+def _is_disconnect_error(exc: Optional[BaseException]) -> bool:
+    """True when the browser page behind a plugin call was closed or disconnected.
+
+    DrissionPage 的异常基类不是 RuntimeError，这里按异常类型名判断，避免强依赖浏览器库。
+    """
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if type(exc).__name__ in _DISCONNECT_ERROR_NAMES:
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 def _response_text(response: Any) -> str:
     """Decode HTTP bodies without trusting a missing/incorrect charset header."""
     raw = getattr(response, "content", None)
@@ -235,18 +255,45 @@ class SiteSession:
         self.thread.start()
 
     def _run(self) -> None:
+        try:
+            while True:
+                task = self.queue.get()
+                if task is None:
+                    self._fail_pending()
+                    return
+                try:
+                    if not hasattr(self, "plugin"):
+                        self.plugin = self._plugin_factory()
+                    result = task.fn(*task.args, **task.kwargs)
+                except BaseException as exc:
+                    task.future.set_exception(exc)
+                else:
+                    task.future.set_result(result)
+        finally:
+            # 浏览器只能由本线程关闭：工作线程结束（含 close 后跑完最后一个任务）时才 quit，
+            # 避免关闭会话时把正在执行的页面打断成 PageDisconnectedError。
+            self._close_browser()
+
+    def _fail_pending(self) -> None:
+        """Reject tasks queued behind the close sentinel instead of leaving them hanging."""
         while True:
-            task = self.queue.get()
-            if task is None:
-                return
             try:
-                if not hasattr(self, "plugin"):
-                    self.plugin = self._plugin_factory()
-                result = task.fn(*task.args, **task.kwargs)
-            except BaseException as exc:
-                task.future.set_exception(exc)
-            else:
-                task.future.set_result(result)
+                task = self.queue.get_nowait()
+            except queue.Empty:
+                return
+            if task is not None:
+                task.future.set_exception(SiteError("SESSION_CLOSED", "site session is closed"))
+
+    def _close_browser(self) -> None:
+        """Quit this session's browser once; safe to call repeatedly."""
+        holder = getattr(self, "holder", None) or {}
+        lock = holder.get("lock")
+        if lock is None:
+            crawler = self.crawler or holder.pop("crawler", None)
+        else:
+            with lock:
+                crawler = self.crawler or holder.pop("crawler", None)
+        _close_crawler(crawler)
 
     def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         timeout = kwargs.pop("timeout", 30)
@@ -259,23 +306,26 @@ class SiteSession:
         except FutureTimeout as exc:
             raise SiteError("TIMEOUT", "site call exceeded %.3f seconds" % timeout) from exc
 
-    def close(self) -> None:
+    def close(self, force: bool = False) -> None:
+        """Stop accepting work; the worker quits its browser when its task is done.
+
+        ``force`` quits immediately (used on shutdown, where in-flight work is lost anyway).
+        """
         if self.closed:
             return
         self.closed = True
         holder = getattr(self, "holder", None) or {}
         lock = holder.get("lock")
-        crawler = self.crawler
         if lock is not None:
             with lock:
                 holder["closed"] = True
-                crawler = crawler or holder.get("crawler")
-        else:
-            crawler = crawler or holder.get("crawler")
-        if self.thread.is_alive():
-            self.queue.put(None)
-            self.thread.join(timeout=2)
-        _close_crawler(crawler)
+        if force or not self.thread.is_alive():
+            self._close_browser()
+            return
+        self.queue.put(None)
+        if self.thread is threading.current_thread():
+            return
+        self.thread.join(timeout=2)
 
 
 def _close_crawler(crawler: Any) -> None:
@@ -399,6 +449,19 @@ class SiteSessionManager:
 
     def call(self, site_id: str, method_name: str, *args: Any, **kwargs: Any) -> Any:
         timeout = kwargs.pop("timeout", 30)
+        started = self.clock()
+        try:
+            return self._invoke(site_id, method_name, args, kwargs, timeout)
+        except SiteError as exc:
+            if exc.code != "PLUGIN_ERROR" or not _is_disconnect_error(exc.__cause__):
+                raise
+            if self.clock() - started > float(timeout) * 0.5:
+                raise
+        # 浏览器页面被并发重置/关闭导致的断连：换一个新会话重试一次，失败再如实上报
+        return self._invoke(site_id, method_name, args, kwargs, timeout)
+
+    def _invoke(self, site_id: str, method_name: str, args: Tuple[Any, ...],
+                kwargs: Dict[str, Any], timeout: Any) -> Any:
         self.cleanup_idle()
         session = self._ensure_session(site_id)
 
@@ -436,12 +499,12 @@ class SiteSessionManager:
             raise SiteError("PLUGIN_ERROR", "site=%s method=%s: %s: %s" % (
                 site_id, method_name, type(exc).__name__, exc)) from exc
 
-    def _close_session(self, site_id: str) -> None:
+    def _close_session(self, site_id: str, force: bool = False) -> None:
         session = self.sessions.pop(site_id, None)
         self.last_used.pop(site_id, None)
         self.browser_lru.pop(site_id, None)
         if session is not None:
-            session.close()
+            session.close(force=force)
 
     def close(self, site_id: str) -> None:
         with self._lock:
@@ -466,7 +529,7 @@ class SiteSessionManager:
             if cleanup_stop is not None:
                 cleanup_stop.set()
             for site_id in list(self.sessions):
-                self._close_session(site_id)
+                self._close_session(site_id, force=True)
             for site_id, crawler in list(self.login_slots.items()):
                 _close_crawler(crawler)
                 self.login_slots.pop(site_id, None)

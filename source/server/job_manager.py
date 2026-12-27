@@ -274,6 +274,8 @@ class JobManager:
             self._progress_bytes[job_id] = progress["bytes_done"]
             total = progress.get("images_total", 0) or 0
             done = progress.get("images_done", 0) or 0
+            chapters_total = progress.get("chapters_total", 0) or 0
+            chapters_done = progress.get("chapters_done", 0) or 0
             if total:
                 progress["percent"] = 10.0 + 80.0 * min(1.0, float(done) / total)
             elif progress.get("chapters_total"):
@@ -287,6 +289,10 @@ class JobManager:
                 # completed image instead of noisy per-callback byte speed.
                 seconds_per_image = elapsed_total / float(done)
                 progress["eta_seconds"] = round((total - done) * seconds_per_image, 1)
+            elif not total and chapters_total and 0 < chapters_done < chapters_total and elapsed_total > 0:
+                # 浏览器渲染站点（如图片加密）总页数运行时才知道，只能按章节估时
+                seconds_per_chapter = elapsed_total / float(chapters_done)
+                progress["eta_seconds"] = round((chapters_total - chapters_done) * seconds_per_chapter, 1)
             else:
                 progress["eta_seconds"] = None
             values = current.to_dict()

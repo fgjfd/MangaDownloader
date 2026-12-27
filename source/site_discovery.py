@@ -12,7 +12,16 @@ import shutil
 
 
 def _get_data_dir():
-    """获取数据目录（存放爬虫.py文件）"""
+    """获取站点文件目录，与站点注册表保持一致。
+
+    打包版优先用 exe 同级的 sites_data（用户可自行增删），其次用程序内置的副本；
+    旧实现固定取 exe 同级目录并在缺失时新建空目录，导致内置站点全部“消失”。
+    """
+    try:
+        from server import paths as app_paths
+        return str(app_paths.sites_dir())
+    except (ImportError, OSError, AttributeError):
+        pass
     if getattr(sys, 'frozen', False):
         base_dir = os.path.dirname(sys.executable)
     else:
@@ -50,11 +59,11 @@ def _load_crawler_from_file(file_path):
 def discover_sites():
     """从 sites_data/ 目录扫描所有 .py 文件加载站点"""
     global _sites_cache
-    if _sites_cache is not None:
+    if _sites_cache:
         return {name: cls for name, (cls, _) in _sites_cache.items()}
 
     sites = {}
-    _sites_cache = {}
+    loaded = {}
     data_dir = _get_data_dir()
 
     # 扫描目录下的所有 *_crawler.py 文件
@@ -66,8 +75,10 @@ def discover_sites():
                 if crawler_class:
                     site_name = crawler_class.SITE_NAME
                     sites[site_name] = crawler_class
-                    _sites_cache[site_name] = (crawler_class, file_path)
+                    loaded[site_name] = (crawler_class, file_path)
 
+    # 扫描不到站点时不缓存空结果：站点目录可能稍后才就绪（更新/解压中），下次调用重新扫描
+    _sites_cache = loaded or None
     return sites
 
 
@@ -79,11 +90,13 @@ def refresh_sites():
 
 
 def get_site_crawler_class(site_name):
-    """获取指定网站的爬虫类"""
+    """获取指定网站的爬虫类（缓存里没有时重新扫描一次，兼容站点目录晚就绪）"""
     sites = discover_sites()
     if site_name not in sites:
+        sites = refresh_sites()
+    if site_name not in sites:
         available = ', '.join(sites.keys()) if sites else '无'
-        raise ValueError(f"不支持的站点: {site_name}。可用站点: {available}")
+        raise ValueError(f"不支持的站点: {site_name}。可用站点: {available}（站点目录: {_get_data_dir()}）")
     return sites[site_name]
 
 
@@ -252,10 +265,11 @@ def add_site_folder(folder_path):
 def remove_site(site_name):
     """删除站点（删除.py文件）"""
     discover_sites()
-    if site_name not in _sites_cache:
+    cache = _sites_cache or {}
+    if site_name not in cache:
         raise ValueError(f"未找到站点: {site_name}")
 
-    file_path = _sites_cache[site_name][1]
+    file_path = cache[site_name][1]
 
     if os.path.exists(file_path):
         os.remove(file_path)

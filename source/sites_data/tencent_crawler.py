@@ -5,13 +5,26 @@ import time
 import threading
 import re
 import subprocess
+from contextlib import contextmanager
 from functools import partial
 from urllib.parse import quote, urljoin, urlparse
 
-# 隐藏子进程的控制台窗口
-# errors='ignore'兜底：部分系统进程（cmd/wmic）输出GBK，强制utf-8解码会在后台线程崩溃
+# 隐藏子进程的控制台窗口。
+# 注意：只能包住 execjs 调用，不能全局替换 subprocess.Popen——那会让进程内所有
+# subprocess.run(capture_output=True) 返回 str 而不是 bytes（目录选择器等会直接报错）。
 CREATE_NO_WINDOW = 0x08000000
-subprocess.Popen = partial(subprocess.Popen, encoding='utf-8', errors='ignore', creationflags=CREATE_NO_WINDOW)
+
+
+@contextmanager
+def _hidden_subprocess():
+    """仅在本段代码内让子进程无窗口运行（execjs/Node 兜底用）。"""
+    original = subprocess.Popen
+    subprocess.Popen = partial(original, encoding='utf-8', errors='ignore',
+                               creationflags=CREATE_NO_WINDOW)
+    try:
+        yield
+    finally:
+        subprocess.Popen = original
 
 from lxml import etree
 from utils import is_normal_url
@@ -126,8 +139,9 @@ def _decrypt_tencent(data, nonce):
         if not _EXECJS_AVAILABLE:
             raise
         try:
-            ctx = execjs.compile(js_code)
-            return ctx.call("Base", data, nonce)
+            with _hidden_subprocess():
+                ctx = execjs.compile(js_code)
+                return ctx.call("Base", data, nonce)
         except Exception as e2:
             print(f"execjs兜底解密也失败: {e2}")
             raise
@@ -601,8 +615,9 @@ class TencentCrawler(SitePlugin):
                     # 2) 回退 execjs eval（仅当 execjs 可用）
                     if not nonce and _EXECJS_AVAILABLE:
                         try:
-                            ctx = execjs.compile(js_code)
-                            nonce = ctx.eval(nonce_expr)
+                            with _hidden_subprocess():
+                                ctx = execjs.compile(js_code)
+                                nonce = ctx.eval(nonce_expr)
                         except Exception as e:
                             print(f"execjs计算nonce失败: {e}")
 

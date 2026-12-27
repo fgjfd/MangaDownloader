@@ -16,10 +16,32 @@ from server.models import HomeItem
 from server.models import HomeSection
 from server.models import ImageRef
 from server.models import PageResult
+from server.plugin_base import BrowseError
 from server.plugin_base import SitePlugin
 from server.refs import decode_ref
 from server.refs import encode_ref
 from utils import is_normal_url
+
+# 解析失败类异常：页面结构变化、网络抖动、浏览器页面断开等，统一按"没解析到内容"处理
+_PARSE_FAILURES = (AttributeError, OSError, RuntimeError, TypeError, ValueError)
+_BROWSER_ERROR_TYPES = None
+
+
+def _browser_error_types():
+    """DrissionPage 的异常基类（惰性导入，避免纯 HTTP 场景在启动时加载浏览器依赖）。"""
+    global _BROWSER_ERROR_TYPES
+    if _BROWSER_ERROR_TYPES is None:
+        try:
+            from DrissionPage.errors import BaseError
+        except ImportError:  # pragma: no cover - 缺少浏览器依赖时只能用内置异常
+            _BROWSER_ERROR_TYPES = ()
+        else:
+            _BROWSER_ERROR_TYPES = (BaseError,)
+    return _BROWSER_ERROR_TYPES
+
+
+def _browse_failures():
+    return _PARSE_FAILURES + _browser_error_types()
 
 
 class _CardParser(HTMLParser):
@@ -27,7 +49,7 @@ class _CardParser(HTMLParser):
         HTMLParser.__init__(self)
         self.cards = []
         self._anchor = None
-        self._image = None
+        self._images = []
         self._text = []
 
     def handle_starttag(self, tag, attrs):
@@ -35,10 +57,12 @@ class _CardParser(HTMLParser):
         href = attributes.get("href", "")
         if tag == "a" and "/detail/mc" in href:
             self._anchor = {"href": href, "title": attributes.get("title", ""),
-                            "text": [], "image": {}}
+                            "text": [], "images": []}
+            self._images = []
             self._text = []
         elif self._anchor is not None and tag == "img":
-            self._image = attributes
+            # 同一个卡片里可能同时有封面图和排名/角标小图，全部收集后统一挑选
+            self._images.append(attributes)
 
     def handle_data(self, data):
         if self._anchor is not None:
@@ -47,10 +71,11 @@ class _CardParser(HTMLParser):
     def handle_endtag(self, tag):
         if tag == "a" and self._anchor is not None:
             self._anchor["text"] = " ".join(self._anchor["text"]).strip()
-            self._anchor["image"] = self._image or {}
+            self._anchor["images"] = self._images
+            self._anchor["image"] = {}
             self.cards.append(self._anchor)
             self._anchor = None
-            self._image = None
+            self._images = []
 
 # 站点登录标注：REQUIRES_LOGIN=True；SUPPORTS_COOKIE_INPUT=True；完整功能需登录；免费内容可浏览/搜索，付费章节与下载可能需要登录并填写 Cookie
 
@@ -269,15 +294,38 @@ class BilibiliCrawler(SitePlugin):
             return ''
         return urljoin(base_url, href if not href.startswith('//') else 'https:' + href)
 
-    @staticmethod
-    def _card_title(card, comic_id):
-        image = card.get('image', {})
-        values = [card.get('text', ''), card.get('title', ''), image.get('alt', ''), image.get('title', '')]
-        for value in values:
-            value = ' '.join(str(value).split())
-            if value:
-                return value
-        return 'mc' + comic_id
+    # 卡片里除了封面图，还可能混着排名/角标等小图（B站下发的 24×40 数字图），
+    # URL 里的 @282w 这类尺寸后缀是区分两者的可靠依据
+    _IMAGE_WIDTH_RE = re.compile(r'@(\d+)w')
+
+    @classmethod
+    def _image_width(cls, url):
+        match = cls._IMAGE_WIDTH_RE.search(url or '')
+        return int(match.group(1)) if match else 0
+
+    @classmethod
+    def _pick_cover_image(cls, card):
+        """从卡片内的多张图里挑真正的封面：尺寸最大的一张，角标小图直接丢弃。"""
+        images = card.get('images')
+        if not isinstance(images, list):
+            images = [card.get('image')] if isinstance(card.get('image'), dict) else []
+        best = None
+        for image in images:
+            if not isinstance(image, dict):
+                continue
+            # 同一张图可能 src 是占位/角标、data-src 才是真封面，两个都参与比较
+            for url in (image.get('src'), image.get('data-src')):
+                url = str(url or '').strip()
+                if not url:
+                    continue
+                width = cls._image_width(url)
+                if 0 < width < 120:
+                    continue
+                if best is None or width > best[0]:
+                    best = (width, url, image)
+        if best is None:
+            return {}
+        return {'src': best[1], 'alt': best[2].get('alt', ''), 'title': best[2].get('title', '')}
 
     def _merge_cards(self, raw_cards, base_url):
         """按详情URL合并同一卡片的图片链接与标题链接，优先保留非空真实标题/封面。"""
@@ -291,7 +339,7 @@ class BilibiliCrawler(SitePlugin):
             if not match:
                 continue
             comic_id = match.group(1)
-            image = card.get('image') if isinstance(card.get('image'), dict) else {}
+            image = self._pick_cover_image(card)
             raw_title = ''
             for value in (card.get('text', ''), card.get('title', ''), image.get('alt', ''), image.get('title', '')):
                 value = ' '.join(str(value).split())
@@ -300,7 +348,7 @@ class BilibiliCrawler(SitePlugin):
                     break
             title = raw_title or ('mc' + comic_id)
             real_title = bool(raw_title)
-            cover_url = self._absolute_url(base_url, image.get('src') or image.get('data-src'))
+            cover_url = self._absolute_url(base_url, image.get('src'))
             if detail_url not in merged:
                 merged[detail_url] = [comic_id, title, detail_url, cover_url, real_title]
                 order.append(detail_url)
@@ -324,12 +372,28 @@ class BilibiliCrawler(SitePlugin):
             return []
         raw_cards = tab.run_js("""
         var result = [];
+        function score(img) {
+            // 未加载的懒加载封面 naturalWidth 还是 0，改用 URL 里的 @282w 后缀和布局尺寸判断大小
+            var size = 0;
+            [img.getAttribute('src'), img.getAttribute('data-src')].forEach(function (url) {
+                var match = /@(\\d+)w/.exec(url || '');
+                if (match) size = Math.max(size, parseInt(match[1], 10));
+            });
+            var rect = img.getBoundingClientRect();
+            return Math.max(size, Math.round(Math.max(0, rect.width)));
+        }
         document.querySelectorAll('a[href*="/detail/mc"]').forEach(function (a) {
-            var image = a.querySelector('img');
+            var best = null, bestScore = -1;
+            a.querySelectorAll('img').forEach(function (img) {
+                var value = score(img);
+                if (value > bestScore) { bestScore = value; best = img; }
+            });
+            // 排名/角标小图（B站下发的 24×40 数字图）不是封面，宁可不显示
+            if (bestScore >= 0 && bestScore < 120) best = null;
             result.push({href: a.getAttribute('href') || '', text: (a.innerText || '').trim(),
-                title: a.getAttribute('title') || '', image: image ? {
-                    src: image.getAttribute('src') || image.getAttribute('data-src') || '',
-                    alt: image.getAttribute('alt') || '', title: image.getAttribute('title') || ''
+                title: a.getAttribute('title') || '', image: best ? {
+                    src: best.getAttribute('src') || best.getAttribute('data-src') || '',
+                    alt: best.getAttribute('alt') || '', title: best.getAttribute('title') || ''
                 } : {}});
         });
         return result;
@@ -362,10 +426,17 @@ class BilibiliCrawler(SitePlugin):
         url = self.SITE_URL
         try:
             html = self._fetch_html(url, mode='browser', wait_xpath='a[href*="/detail/mc"]', scroll_times=2)
-            cards = self._cards(html, url)
-            if not cards:
+            # 优先用页面里实测的图片尺寸挑封面：B站有的卡片会把排名/角标小图放在封面位置，
+            # 只按 HTML 里的 <img> 顺序解析会把 24×40 的数字小图当成封面放大显示
+            cards = []
+            try:
                 cards = self._browser_cards(url)
-        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            except _browse_failures():
+                cards = []
+            if not cards:
+                cards = self._cards(html, url)
+        except _browse_failures():
+            # 首页推荐只是锦上添花：浏览器断连/页面结构变化时降级为"可直接搜索"
             cards = []
         items = [HomeItem(title=title, comic_ref=encode_ref(detail_url), detail_url=detail_url,
                           cover=ImageRef(url=cover, referer=self.SITE_URL,
@@ -382,10 +453,13 @@ class BilibiliCrawler(SitePlugin):
 
     def search_comics(self, keyword, page=1):
         url = 'https://manga.bilibili.com/search?keyword=%s' % quote(keyword)
-        html = self._fetch_html(url, mode='browser', wait_xpath='a[href*="/detail/mc"]', scroll_times=1)
-        cards = self._cards(html, url)
-        if not cards:
-            cards = self._browser_cards(url)
+        try:
+            html = self._fetch_html(url, mode='browser', wait_xpath='a[href*="/detail/mc"]', scroll_times=1)
+            cards = self._cards(html, url)
+            if not cards:
+                cards = self._browser_cards(url)
+        except _browse_failures() as exc:
+            raise BrowseError('SITE_ERROR', '搜索页加载失败（浏览器页面可能已断开）：%s' % exc) from exc
         items = [self._summary(comic_id, title, detail_url, cover)
                  for comic_id, title, detail_url, cover in cards]
         return PageResult(site_id=self._site_id(), items=items, page=page, has_more=False,
