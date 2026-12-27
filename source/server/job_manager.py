@@ -323,6 +323,50 @@ class JobManager:
             return None
         return self.log_dir / (str(job_id) + ".log")
 
+    def job_state_path(self, job_id):
+        if self.persist_path is None:
+            return None
+        if not job_id or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for ch in str(job_id)):
+            return None
+        return self.persist_path.parent / "jobs_state" / (str(job_id) + ".json")
+
+    def load_job_state(self, job_id):
+        path = self.job_state_path(job_id)
+        if path is None or not path.is_file():
+            return None
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def save_job_state(self, job_id, state):
+        path = self.job_state_path(job_id)
+        if path is None:
+            return None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, temp_name = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=str(path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(state, handle, ensure_ascii=False, indent=2)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temp_name, str(path))
+            finally:
+                if os.path.exists(temp_name):
+                    os.unlink(temp_name)
+            return path
+        except (OSError, TypeError, ValueError):
+            return None
+
+    def delete_job_state(self, job_id):
+        path = self.job_state_path(job_id)
+        if path is not None and path.is_file():
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
     def _append_log_file(self, job_id, line):
         path = self.job_log_path(job_id)
         if path is None:
@@ -366,6 +410,10 @@ class JobManager:
                 return None
             if current.status in TERMINAL_STATUSES:
                 return current
+            if status in ("completed", "cancelled"):
+                # Remove resume state before exposing the terminal status so readers
+                # never observe a completed job with a stale section-state file.
+                self.delete_job_state(job_id)
             progress = dict(current.progress)
             progress["phase"] = status
             progress["percent"] = 100.0 if status == "completed" else progress.get("percent", 0.0)
@@ -488,6 +536,7 @@ class JobManager:
                     log_path.unlink()
             except OSError:
                 pass
+        self.delete_job_state(job_id)
         self._persist()
         self._emit("job.deleted", {"id": job_id})
         return True
@@ -538,6 +587,11 @@ class JobManager:
             self._append_log_file(job_id, "任务已取消")
             self.finish(job_id, "cancelled", error="cancelled")
         except Exception as exc:
+            if self._stopping:
+                # App shutdown closes the interpreter/executors while daemon job
+                # threads are still unwinding. Keep the persisted job active so
+                # it resumes on next startup instead of being marked failed.
+                return
             current = self.get(job_id)
             if current is not None and current.status not in TERMINAL_STATUSES:
                 detail = "%s: %s" % (type(exc).__name__, exc)

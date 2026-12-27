@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import inspect
 import json
+import locale
 import logging
 import mimetypes
 import os
@@ -412,6 +413,18 @@ def _authenticated(request: web.Request, token: str) -> bool:
     return bool(supplied and secrets.compare_digest(str(supplied), token))
 
 
+def _normalize_picked_folder(value: Any) -> Optional[str]:
+    """Normalize a folder-picker result while preserving nested directories."""
+    text = str(value or "").strip().strip('"').strip("'")
+    if not text:
+        return None
+    text = os.path.expandvars(os.path.expanduser(text))
+    try:
+        return os.path.normpath(text) or None
+    except (OSError, ValueError):
+        return text or None
+
+
 def _safe_file(root: Path, tail: str) -> Optional[Path]:
     candidate = (root / tail).resolve()
     try:
@@ -537,7 +550,7 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
     async def site_icon(request: web.Request) -> web.StreamResponse:
         name = request.match_info.get("icon", "")
         if name not in ("favicon.ico", "favicon.png", "apple-touch-icon.png",
-                        "icon-192.png", "icon-256.png", "icon-512.png"):
+                        "icon-192.png", "icon-256.png", "icon-512.png", "reward_qrcode.png"):
             raise APIError(404, "NOT_FOUND", "资源不存在")
         path = static_root / name
         if not path.is_file():
@@ -1397,13 +1410,48 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
     async def pick_folder(request: web.Request) -> web.Response:
         picker = _svc(services, "folder_picker")
         if picker:
-            return web.json_response({"path": picker()})
+            return web.json_response({"path": _normalize_picked_folder(picker())})
         if sys.platform != "win32":
             raise APIError(501, "NOT_SUPPORTED", "当前平台不支持选择目录")
-        command = ["powershell", "-NoProfile", "-Command", "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object Windows.Forms.FolderBrowserDialog; if($d.ShowDialog() -eq 'OK'){$d.SelectedPath}"]
+        initial = ""
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                initial = str(body.get("initial") or "").strip()
+        except Exception:
+            initial = ""
+        if not initial:
+            store = _svc(services, "config_store")
+            if store is not None:
+                try:
+                    initial = str((store.load() or {}).get("download_path") or "").strip()
+                except (OSError, ValueError, TypeError):
+                    initial = ""
+        script = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            "$d.Description = '选择下载目录'; "
+            "$d.ShowNewFolderButton = $true; "
+            "$initial = $env:COMIC_PICK_INITIAL; "
+            "if ($initial -and (Test-Path -LiteralPath $initial -PathType Container)) { $d.SelectedPath = $initial }; "
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }"
+        )
+        command = ["powershell", "-NoProfile", "-STA", "-Command", script]
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        completed = subprocess.run(command, capture_output=True, text=True, timeout=300, creationflags=flags)
-        path = completed.stdout.strip() or None
+        env = dict(os.environ)
+        env["COMIC_PICK_INITIAL"] = initial
+        completed = subprocess.run(command, capture_output=True, timeout=300, creationflags=flags, env=env)
+        raw = completed.stdout or b""
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode(locale.getpreferredencoding(False) or "utf-8", errors="replace")
+        path = _normalize_picked_folder(text)
+        if completed.returncode != 0 and not path:
+            detail = (completed.stderr or b"").decode("utf-8", errors="replace").strip()
+            LOGGER.warning("folder picker failed: %s", detail[:300])
+            raise APIError(500, "PICKER_FAILED", "选择目录失败")
         return web.json_response({"path": path})
 
     async def open_external(request: web.Request) -> web.Response:
@@ -1457,7 +1505,7 @@ def create_app(services: Any, static_dir: Optional[str] = None, token: Optional[
 
     app.router.add_get("/", index)
     app.router.add_get("/assets/{tail:.*}", assets)
-    app.router.add_get(r"/{icon:(?:favicon\.ico|favicon\.png|apple-touch-icon\.png|icon-192\.png|icon-256\.png|icon-512\.png)}", site_icon)
+    app.router.add_get(r"/{icon:(?:favicon\.ico|favicon\.png|apple-touch-icon\.png|icon-192\.png|icon-256\.png|icon-512\.png|reward_qrcode\.png)}", site_icon)
     app.router.add_get("/api/health", health)
     app.router.add_get("/api/sites", sites)
     app.router.add_post("/api/sites/refresh", refresh_sites)

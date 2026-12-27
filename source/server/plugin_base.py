@@ -1,5 +1,6 @@
 """Common site plugin contract and declarative browse delegation."""
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Dict, List, Optional
 
 from server import browse_engine
@@ -36,6 +37,8 @@ class SitePlugin:
     NEEDS_BROWSER = True
     HEALTH_PROBE_KEYWORD = ""
     HOME_MODE = "auto"
+    # Pure HTTP plugins can opt into parallel chapter planning; browser plugins keep 1.
+    PLAN_CONCURRENCY = 1
     CONFIG: Dict[str, Any] = {}
     # Each entry: {"id": "rexue", "name": "热血", "url": "https://...", "mode": "http"|"browser"}
     CATEGORIES: List[Dict[str, Any]] = []
@@ -210,22 +213,58 @@ class SitePlugin:
         plans = []
         browser_render = bool(self.CONFIG.get("browser_render"))
         total = len(chapters)
-        for done, chapter in enumerate(chapters, 1):
-            try:
-                images = self.get_chapter_images(chapter.chapter_ref)
-            except BrowseError as exc:
-                # Auth/capability errors affect the whole site session; content
-                # errors (blocked/empty chapter, single-chapter timeout, ...) must
-                # only skip that chapter instead of aborting a multi-chapter plan.
-                if isinstance(exc, (AuthRequiredError, NotSupportedError)):
-                    raise
-                print("章节解析失败，已跳过：第%s章 %s（%s）" % (
-                    chapter.index, chapter.title, str(exc)[:120]))
+        workers = max(1, min(int(getattr(self, "PLAN_CONCURRENCY", 1) or 1), total or 1))
+        if workers <= 1:
+            for done, chapter in enumerate(chapters, 1):
+                try:
+                    images = self.get_chapter_images(chapter.chapter_ref)
+                except BrowseError as exc:
+                    # Auth/capability errors affect the whole site session; content
+                    # errors (blocked/empty chapter, single-chapter timeout, ...) must
+                    # only skip that chapter instead of aborting a multi-chapter plan.
+                    if isinstance(exc, (AuthRequiredError, NotSupportedError)):
+                        raise
+                    print("章节解析失败，已跳过：第%s章 %s（%s）" % (
+                        chapter.index, chapter.title, str(exc)[:120]))
+                    if progress_cb is not None:
+                        progress_cb(done, total)
+                    continue
+                hrefs = [] if browser_render else [ref.url for ref in images.images]
+                plans.append({"chapter_num": chapter.index, "title": chapter.title, "herf_list": hrefs, "url": chapter.url, "index": chapter.index})
                 if progress_cb is not None:
                     progress_cb(done, total)
+            return plans
+
+        results = [None] * total
+
+        def parse(index, chapter):
+            try:
+                return index, self.get_chapter_images(chapter.chapter_ref), None
+            except BrowseError as exc:
+                if isinstance(exc, (AuthRequiredError, NotSupportedError)):
+                    raise
+                return index, None, exc
+
+        done = 0
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="plan") as executor:
+            futures = [executor.submit(parse, index, chapter) for index, chapter in enumerate(chapters)]
+            try:
+                for future in as_completed(futures):
+                    index, images, exc = future.result()
+                    results[index] = (images, exc)
+                    done += 1
+                    if progress_cb is not None:
+                        progress_cb(done, total)
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                raise
+        for index, chapter in enumerate(chapters):
+            images, exc = results[index]
+            if exc is not None:
+                print("章节解析失败，已跳过：第%s章 %s（%s）" % (
+                    chapter.index, chapter.title, str(exc)[:120]))
                 continue
             hrefs = [] if browser_render else [ref.url for ref in images.images]
             plans.append({"chapter_num": chapter.index, "title": chapter.title, "herf_list": hrefs, "url": chapter.url, "index": chapter.index})
-            if progress_cb is not None:
-                progress_cb(done, total)
         return plans

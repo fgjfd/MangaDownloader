@@ -56,6 +56,8 @@ class PluginContext:
         self.tab = None
         self._http_get = http_get
         self._session = requests.Session()
+        self._owner_thread = threading.current_thread()
+        self._local = threading.local()
 
     def get_cookie_str_path(self) -> str:
         self.cookies_dir_path.mkdir(parents=True, exist_ok=True)
@@ -125,7 +127,13 @@ class PluginContext:
     def _get(self, url: str, kwargs: Dict[str, Any]) -> Any:
         if self._http_get is not None:
             return self._http_get(url, **kwargs)
-        return self._session.get(url, **kwargs)
+        if threading.current_thread() is self._owner_thread:
+            return self._session.get(url, **kwargs)
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = requests.Session()
+            self._local.session = session
+        return session.get(url, **kwargs)
 
 
 class BrowserPluginContext(PluginContext):
@@ -273,8 +281,12 @@ class SiteSession:
 def _close_crawler(crawler: Any) -> None:
     if crawler is None:
         return
-    page = getattr(crawler, "page", None)
     try:
+        close = getattr(crawler, "close", None)
+        if callable(close):
+            close()
+            return
+        page = getattr(crawler, "page", None)
         if page is not None and hasattr(page, "quit"):
             page.quit()
         elif page is not None and hasattr(page, "close"):

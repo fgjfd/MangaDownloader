@@ -270,8 +270,8 @@ class AppRuntime:
             await self.site.stop()
         if self.runner is not None:
             await self.runner.cleanup()
-        self.session_manager.shutdown()
         self.job_manager.shutdown()
+        self.session_manager.shutdown()
         self.browser_pool.shutdown()
 
     def stop(self):
@@ -283,8 +283,8 @@ class AppRuntime:
                 return
             if thread is None or not thread.is_alive() or loop is None or loop.is_closed():
                 self._stopped = True
-                self.session_manager.shutdown()
                 self.job_manager.shutdown()
+                self.session_manager.shutdown()
                 self.browser_pool.shutdown()
                 return
             self._stopped = True
@@ -366,6 +366,10 @@ def main(argv=None):  # noqa: BROAD_EXCEPT_OK
                          no_idle_cleanup=args.no_idle_cleanup)
     try:
         runtime.start()
+        try:
+            paths.comics_dir().mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
         runtime.prewarm_browsers()
         if args.host == "server":
             print("LOCAL_URL=" + runtime.local_url, flush=True)

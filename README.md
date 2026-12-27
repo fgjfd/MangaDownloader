@@ -2,7 +2,7 @@
 
 一个开源、本地运行的漫画浏览与下载桌面工具，采用 **React Web 界面 + Python 本地后端 + Windows 原生窗口 / Edge 应用窗口**，支持插件化站点、在线阅读、多任务下载与每日更新检查。
 
-- 当前版本：**v1.4.14**
+- 当前版本：**v1.4.15**
 - 系统要求：Windows 10 / 11
 - 开源协议：MIT
 - 使用说明与免责声明：[LEGAL.md](LEGAL.md)
@@ -14,20 +14,20 @@
 
 - **现代 Web 界面**：暖纸色/墨色双主题，离线资源打包，无外网字体/CDN；启动时自动最大化并适配窗口缩放。
 - **站点墙与健康状态**：显示站点名称、网址、Request/浏览器模式、平均加载速度、登录要求与健康状态；支持“全部 / 无需登录 / 登录 / 按响应快慢”筛选。
-- **15 个站点、插件化扩展**：14 个 Request 站点 + 1 个浏览器自动化站点；每个站点独立维护，可热加载。
+- **15 个站点、插件化扩展**：14 个 Request 站点 + 1 个浏览器自动化站点；每个站点是独立的 `*_crawler.py`，支持热加载。
 - **首页推荐 / 搜索 / 分类**：支持站点首页推荐、站内搜索和分类列表，带本地缓存与分页去重。
 - **章节选择与在线预览**：正/倒序、搜索、多选、范围选择、全选；单击选中，双击直接阅读。
-- **软件内阅读器**：章节图片经本地代理输出，支持条漫零间隔、懒加载、预取、上下章切换和单图重试。
-- **下载队列**：多任务并发、实时进度/网速/ETA、取消、失败重试、详细日志、打开输出目录、历史记录清理；浏览器渲染下载使用后台浏览器池复用，不再每次重开浏览器。
-- **登录与 Cookie**：支持保存/清除站点 Cookie 与浏览器登录流程，Cookie 仅保存在本机。
+- **软件内阅读器**：章节图片经本地代理（Referer/Cookie/解密/磁盘 LRU 缓存）输出，支持条漫零间隔、懒加载、预取、上下章切换和单图重试。
+- **下载队列**：多任务并发、实时进度/网速/ETA、取消、失败重试、日志、打开输出目录、历史记录清理，任务持久化可恢复。
+- **登录与 Cookie**：支持保存/清除站点 Cookie 与浏览器登录流程，Cookie 仅保存在本机 `cookies/`。
 - **每日更新检查**：每天自动检查 `update.json`，有新版本时提示；设置页“检查更新”会告知是否有新版本，有新版本时弹出下载链接引导。
-- **站点诊断**：健康检查、进度显示、站点插件与 Cookie 管理；自动检测 Chrome / Edge 浏览器路径并提醒。
+- **站点诊断**：健康检查、进度显示、上传/删除站点插件与 Cookie 管理。
 
 ## 支持站点
 
 | 站点 | 地址 | 模式 | 需登录 | Cookie | 说明 |
 |---|---|---|---|---|---|
-| 包子漫画 | https://cn.bzmanga.com/classify | Request | 否 | 不需要 | 免登录浏览、搜索与下载公开章节；被源站屏蔽章节自动跳过 |
+| 包子漫画 | https://cn.bzmanga.com/classify | Request | 否 | 不需要 | 免登录浏览、搜索与下载公开章节 |
 | 小包子 | https://baozimh.org/ | Request | 否 | 不需要 | 公开接口获取章节图，无需登录 |
 | 哔哩哔哩漫画 | https://manga.bilibili.com/ | 浏览器 | 是 | 支持 | 付费/受限章节需登录并填写 Cookie |
 | 菠萝包 | https://manhua.sfacg.com/ | Request | 是 | 支持 | 部分章节需登录；详情页受站点改版影响暂不可用 |
@@ -42,28 +42,59 @@
 
 > 站点可用性取决于第三方站点与当前网络环境，可能随站点改版、地区网络或登录状态变化；部分站点可能需要代理或 VPN。
 
-## 项目说明
+## 快速开始
 
-完整客户端由本地 Python 后端、React Web 前端、15 个站点插件、桌面窗口宿主和自动化测试组成。本仓库包含开源项目说明、法律声明、更新清单（`update.json`）以及 `source/` 下的主程序 Python 源代码。
+### 运行源码
 
-- 主程序代码：`source/run_app.py`
-- 后端与更新检查：`source/server/`
-- 15 个站点插件：`source/sites_data/`
-- 构建与辅助脚本：`source/scripts/`
-- 依赖清单：`source/requirements*.txt`
-- 下载链接配置示例：`source/download_links.example.json`
+```bash
+python -m pip install -r requirements.txt
+python run_app.py
+```
 
-> 开源源码目录不包含外部网盘分发链接；安装包与站点资源由应用内分发渠道提供。
+可选参数：`python run_app.py --host app`（强制 Edge/Chrome 应用窗口）、`--host webview`（强制 WebView2 窗口）、`--host server`（仅启动本地服务并打印 URL/Token）。
 
-- 当前版本：**v1.4.14**
-- 支持 Windows 10 / 11 桌面端
-- 开源协议：MIT
-- 使用说明与免责声明：[LEGAL.md](LEGAL.md)
+### 前端开发与测试
 
-## 更新说明
+```bash
+cd frontend
+npm install
+npm run build
+npm run typecheck
+npx vitest run
+npx playwright test
+```
 
-- 软件每天自动读取本仓库 `update.json` 检查版本，发现新版本时会在界面顶部提示。
-- 覆盖安装前请退出软件，并保留 `cookies/`、`config.json`、`data/` 与下载目录。
+### 打包 EXE
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/build_exe.ps1 -Target win10 `
+  -PythonExe "C:\Users\27427\AppData\Local\Programs\Python\Python312\python.exe"
+```
+
+产物位于 `dist/`：`通用漫画下载器.exe`、`sites_data/`、`web_dist/`、`download_links.json`、`LEGAL.md`。
+
+## 项目结构
+
+```text
+通用漫画下载器/
+├── run_app.py          # 桌面应用入口
+├── server/             # 本地后端 API、任务、缓存、更新检查
+├── frontend/           # React + TypeScript 前端
+├── sites_data/         # 15 个站点爬虫插件
+├── web_dist/           # 前端构建产物
+├── scripts/            # 构建与辅助脚本
+├── tests/              # 后端/前端/E2E 测试与夹具
+├── docs/               # 站点状态、审计、API 与爬虫开发指南（CRAWLER_GUIDE.md / PURE_REQUEST_CRAWLER_GUIDE.md）
+├── LEGAL.md            # 使用说明与免责声明
+├── update.json         # 更新清单（版本/日期/简短说明）
+└── README.md           # 项目说明
+```
+
+## 版本与更新
+
+- 软件每天自动检查一次 `update.json`；发现新版本时顶部提示，设置页“检查更新”会告知是否有新版本，有新版本时弹出下载链接引导。
+- 完整包与站点资源的下载链接保存在程序同级的 `download_links.json` 中，可直接修改该文件，无需重新打包；格式可参考 `download_links.example.json`。
+- 覆盖安装前请退出软件，并保留 `cookies/`、`config.json`、`download_links.json`、`data/` 与漫画下载目录（默认程序目录下的「漫画」文件夹）。
 
 ## 免责声明
 

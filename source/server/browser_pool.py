@@ -11,6 +11,10 @@ def _close_crawler(crawler):
     if crawler is None:
         return
     try:
+        close = getattr(crawler, "close", None)
+        if callable(close):
+            close()
+            return
         page = getattr(crawler, "page", None)
         closer = getattr(page, "quit", None) or getattr(page, "close", None)
         if callable(closer):

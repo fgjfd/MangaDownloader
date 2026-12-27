@@ -1383,11 +1383,9 @@ async def download_batch(images_to_download, concurrent_limit, thread_count=4, u
     HTTP 协程模式统一在当前事件循环运行并复用共享 aiohttp Session，不再为每章创建多个线程/事件循环。
     """
     if use_thread_only:
-        # 纯多线程模式（requests）
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None,
-            download_batch_thread_only,
+        # 纯多线程模式（requests）：直接在当前任务线程执行，避免默认 executor 在应用退出时被关闭后抛
+        # RuntimeError: cannot schedule new futures after shutdown。
+        return download_batch_thread_only(
             images_to_download,
             thread_count,
             progress_callback,
@@ -1494,7 +1492,7 @@ def save_image_urls_to_json(all_chapters_data, comic_name, base_path=None, optio
     return json_path
 
 
-async def download_all_chapters(all_chapters_data, comic_name, base_path=None, save_json_only=False, concurrent_limit=3, download_thread_count=4, use_thread_coroutine=True, progress_callback=None, max_retries=3, use_thread_only=False, first_timeout=8, retry_timeout=15, site_crawler=None, options=None):
+async def download_all_chapters(all_chapters_data, comic_name, base_path=None, save_json_only=False, concurrent_limit=3, download_thread_count=4, use_thread_coroutine=True, progress_callback=None, max_retries=3, use_thread_only=False, first_timeout=8, retry_timeout=15, site_crawler=None, options=None, write_manifest=True, write_failed_json=True):
     """下载所有章节，可选只保存JSON不下载
     
     Args:
@@ -1522,7 +1520,7 @@ async def download_all_chapters(all_chapters_data, comic_name, base_path=None, s
     if not os.path.exists(main_folder):
         os.makedirs(main_folder)
     
-    json_path = save_image_urls_to_json(all_chapters_data, comic_name, base_path, options)
+    json_path = save_image_urls_to_json(all_chapters_data, comic_name, base_path, options) if write_manifest else None
     
     if save_json_only:
         print(f"仅保存JSON，跳过下载")
@@ -1613,7 +1611,9 @@ async def download_all_chapters(all_chapters_data, comic_name, base_path=None, s
         render_mode = None
         if use_browser_mode:
             render_mode = getattr(site_crawler, 'CONFIG', {}).get('render_mode', 'canvas')
-        failed_json_path = save_failed_json(all_failed, comic_name, base_path,
+        failed_json_path = None
+        if write_failed_json:
+            failed_json_path = save_failed_json(all_failed, comic_name, base_path,
                                                 site_name=site_name, render_mode=render_mode)
         print(f"{'='*50}")
         if options is None:
@@ -1622,16 +1622,18 @@ async def download_all_chapters(all_chapters_data, comic_name, base_path=None, s
         return all_failed, failed_json_path, False  # 有失败图片，不压缩
     else:
         # 全部成功，删除JSON文件
-        json_path = os.path.join(main_folder, "image_urls.json")
-        if os.path.exists(json_path):
-            os.remove(json_path)
-            print(f"已删除image_urls.json（无缺页）")
+        if write_manifest:
+            json_path = os.path.join(main_folder, "image_urls.json")
+            if os.path.exists(json_path):
+                os.remove(json_path)
+                print(f"已删除image_urls.json（无缺页）")
         
         # 删除可能存在的失败列表文件
-        failed_json_path = os.path.join(main_folder, "failed_images.json")
-        if os.path.exists(failed_json_path):
-            os.remove(failed_json_path)
-            print(f"已删除failed_images.json（全部成功）")
+        if write_failed_json:
+            failed_json_path = os.path.join(main_folder, "failed_images.json")
+            if os.path.exists(failed_json_path):
+                os.remove(failed_json_path)
+                print(f"已删除failed_images.json（全部成功）")
     
     print(f"{'='*50}")
     if options is None:
@@ -1908,7 +1910,11 @@ def retry_failed_chapters_via_browser(json_path, site_name, browser_path, headle
             progress_callback, max_workers)
     finally:
         try:
-            crawler.page.close()
+            close = getattr(crawler, 'close', None)
+            if callable(close):
+                close()
+            else:
+                crawler.page.close()
         except Exception:
             pass
 

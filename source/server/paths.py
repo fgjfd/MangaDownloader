@@ -60,9 +60,24 @@ def data_dir(override: Optional[PathLike] = None) -> Path:
     return app_dir() / "data"
 
 
+def comics_dir(override: Optional[PathLike] = None) -> Path:
+    """Return the default comic storage folder beside the executable/project."""
+    return app_dir(override) / "漫画"
+
+
+def downloads_dir(override: Optional[PathLike] = None) -> Path:
+    """Backward-compatible alias for the default comic storage folder."""
+    return comics_dir(override)
+
+
 def cache_dir(override: Optional[PathLike] = None) -> Path:
     """Return the cache directory."""
     return data_dir(override) / "cache"
+
+
+def browser_tmp_dir(override: Optional[PathLike] = None) -> Path:
+    """Return the app-owned root for temporary browser profiles (never %TEMP%)."""
+    return data_dir(override) / "browser_tmp"
 
 
 def media_dir(override: Optional[PathLike] = None) -> Path:

@@ -68,6 +68,7 @@ class WmhCrawler(SitePlugin):
     NEEDS_BROWSER = False
     HEALTH_PROBE_KEYWORD = '斗破'
     HOME_MODE = 'recommendations'
+    PLAN_CONCURRENCY = 4
 
     # 站点配置
     CONFIG = {

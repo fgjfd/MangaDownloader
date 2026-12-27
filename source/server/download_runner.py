@@ -140,6 +140,147 @@ class DownloadRunner:
             result["retryable"] = bool(value[0])
         manager.finish(job.id, "completed", result=result)
 
+    PLAN_CHUNK_SIZE = 100
+    PLAN_TIMEOUT_PER_CHAPTER = 30
+    PLAN_TIMEOUT_MIN = 600
+    PLAN_TIMEOUT_MAX = 3600
+
+    @classmethod
+    def _plan_timeout(cls, chapter_count):
+        count = max(1, int(chapter_count or 1))
+        return max(cls.PLAN_TIMEOUT_MIN, min(cls.PLAN_TIMEOUT_MAX,
+                                             cls.PLAN_TIMEOUT_PER_CHAPTER * count + 300))
+
+    @staticmethod
+    def _skipped_chapters(chapters, chapters_data):
+        planned_indices = {str(item.get("chapter_num")) for item in chapters_data
+                           if isinstance(item, dict) and item.get("chapter_num") is not None}
+        planned_urls = {str(item.get("url")) for item in chapters_data
+                        if isinstance(item, dict) and item.get("url")}
+        return [
+            {"index": chapter.index, "title": chapter.title, "url": chapter.url}
+            for chapter in chapters
+            if str(chapter.index) not in planned_indices and str(chapter.url) not in planned_urls
+        ]
+
+    @staticmethod
+    def _log_skipped_chapters(manager, job_id, skipped, prefix=""):
+        if not skipped:
+            return
+        preview = "、".join("第%s章 %s" % (item["index"], item["title"]) for item in skipped[:12])
+        if len(skipped) > 12:
+            preview += " 等共%d章" % len(skipped)
+        manager.append_log(job_id, "%s计划跳过 %d 章（单章无图/源站屏蔽/超时等），其余章节继续下载：%s" % (
+            prefix, len(skipped), preview))
+
+    SECTION_STATE_VERSION = 1
+
+    def _new_section_state(self, job, chunks, output_dir, comic_folder_name):
+        return {
+            "version": self.SECTION_STATE_VERSION,
+            "job_id": job.id,
+            "site_id": job.site_id,
+            "comic_ref": job.comic_ref,
+            "comic_title": job.comic_title,
+            "output_dir": output_dir,
+            "comic_folder_name": comic_folder_name,
+            "chunk_size": self.PLAN_CHUNK_SIZE,
+            "chapter_refs": list(job.chapter_refs),
+            "sections": [
+                {"index": index, "chapter_refs": [c.chapter_ref for c in chunk],
+                 "status": "pending", "plan": [], "skipped": [], "images_total": 0, "failed": []}
+                for index, chunk in enumerate(chunks, 1)
+            ],
+        }
+
+    def _load_section_state(self, manager, job, chunks, output_dir, comic_folder_name):
+        state = None
+        loader = getattr(manager, "load_job_state", None)
+        if callable(loader):
+            try:
+                state = loader(job.id)
+            except Exception:
+                state = None
+        valid = isinstance(state, dict) and state.get("version") == self.SECTION_STATE_VERSION
+        if valid:
+            valid = (state.get("job_id") == job.id and state.get("site_id") == job.site_id and
+                     state.get("comic_ref") == job.comic_ref and state.get("output_dir") == output_dir and
+                     state.get("comic_folder_name") == comic_folder_name and
+                     state.get("chunk_size") == self.PLAN_CHUNK_SIZE and
+                     state.get("chapter_refs") == list(job.chapter_refs))
+        if valid:
+            sections = state.get("sections")
+            if not isinstance(sections, list) or len(sections) != len(chunks):
+                valid = False
+            else:
+                for section, chunk in zip(sections, chunks):
+                    if not isinstance(section, dict) or section.get("chapter_refs") != [c.chapter_ref for c in chunk]:
+                        valid = False
+                        break
+        if not valid:
+            return self._new_section_state(job, chunks, output_dir, comic_folder_name), False
+        for section in state["sections"]:
+            plan = section.get("plan") if isinstance(section.get("plan"), list) else []
+            skipped = section.get("skipped") if isinstance(section.get("skipped"), list) else []
+            failed = section.get("failed") if isinstance(section.get("failed"), list) else []
+            section["plan"] = plan
+            section["skipped"] = skipped
+            section["failed"] = failed
+            try:
+                section["images_total"] = max(0, int(section.get("images_total") or 0))
+            except (TypeError, ValueError):
+                section["images_total"] = 0
+            status = str(section.get("status") or "pending")
+            if status == "completed" and failed:
+                status = "failed"
+            elif status == "completed" and not plan:
+                status = "skipped"
+            elif status == "skipped" and plan:
+                status = "planned"
+            elif status in ("planned", "failed") and not plan:
+                status = "pending"
+            elif status not in ("pending", "planned", "completed", "failed", "skipped"):
+                status = "pending"
+            section["status"] = status
+        return state, True
+
+    @staticmethod
+    def _save_section_state(manager, job_id, state):
+        saver = getattr(manager, "save_job_state", None)
+        if callable(saver):
+            try:
+                saver(job_id, state)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _state_totals(state):
+        total_images = 0
+        completed_images = 0
+        completed_chapters = 0
+        all_plan = []
+        all_skipped = []
+        all_failed = []
+        for section in state.get("sections", []):
+            plan = section.get("plan") or []
+            all_plan.extend(plan)
+            all_skipped.extend(section.get("skipped") or [])
+            all_failed.extend(section.get("failed") or [])
+            images = int(section.get("images_total") or 0)
+            total_images += images
+            if section.get("status") == "completed":
+                completed_images += images
+            if section.get("status") in ("completed", "skipped"):
+                completed_chapters += len(section.get("chapter_refs") or [])
+        return {
+            "total_images": total_images,
+            "completed_images": completed_images,
+            "completed_chapters": completed_chapters,
+            "plan": all_plan,
+            "skipped": all_skipped,
+            "failed": all_failed,
+        }
+
     def run_job(self, job, manager, cancel_event):
         """Execute one job, returning pooled browsers or closing per-job crawlers."""
         owned_crawlers = []
@@ -159,6 +300,10 @@ class DownloadRunner:
                         pass
                     continue
                 try:
+                    close = getattr(crawler, "close", None)
+                    if callable(close):
+                        close()
+                        continue
                     page = getattr(crawler, "page", None)
                     closer = getattr(page, "quit", None) or getattr(page, "close", None)
                     if callable(closer):
@@ -180,7 +325,7 @@ class DownloadRunner:
             manager.finish(job.id, "completed", result={"output_dir": "", "failed_downloads": [],
                           "failed_json_path": None, "zip_path": None, "render_mode": None, "dry_run": True})
             return
-        output_dir = settings.get("output_dir", settings.get("download_path", "")) or tempfile.gettempdir()
+        output_dir = settings.get("output_dir", settings.get("download_path", "")) or str(paths.comics_dir())
         manager.append_log(job.id, "任务参数：site_id=%s comic_ref=%s 章节数=%d 输出目录=%s" % (
             job.site_id, job.comic_ref, len(job.chapter_refs), output_dir))
         site_info = self.registry.get_info(job.site_id) if self.registry else None
@@ -203,69 +348,43 @@ class DownloadRunner:
         chapters = [selected[ref] for ref in job.chapter_refs]
         chapter_dicts = [{"index": c.index, "title": c.title, "url": c.url, "chapter_ref": c.chapter_ref} for c in chapters]
         manager.update_chapters(job.id, chapter_dicts)
-        plan_timeout = max(360, min(1800, 60 * max(1, len(chapters)) + 300))
+        chunks = [chapters[i:i + self.PLAN_CHUNK_SIZE]
+                  for i in range(0, len(chapters), self.PLAN_CHUNK_SIZE)]
+        multi_section = len(chunks) > 1
         preview = "、".join("第%s章 %s" % (c.index, c.title) for c in chapters[:12])
         if len(chapters) > 12:
             preview += " 等共%d章" % len(chapters)
-        manager.append_log(job.id, "开始整理下载计划：%d 章（超时上限 %d 秒）" % (len(chapters), plan_timeout))
+        if multi_section:
+            manager.append_log(job.id, "章节较多（%d 章），按每 %d 章分 %d 节下载" % (
+                len(chapters), self.PLAN_CHUNK_SIZE, len(chunks)))
+            manager.append_log(job.id, "开始分节处理：%d 章，共 %d 节（每节最多 %d 章）" % (
+                len(chapters), len(chunks), self.PLAN_CHUNK_SIZE))
+        else:
+            manager.append_log(job.id, "开始整理下载计划：%d 章（超时上限 %d 秒）" % (
+                len(chapters), self._plan_timeout(len(chapters))))
         manager.append_log(job.id, "待解析章节：%s" % preview)
 
-        def on_plan_progress(done=0, total=0, *_args, **_kwargs):
-            try:
-                done_int = int(done)
-                total_int = int(total)
-            except (TypeError, ValueError):
-                return
-            title = chapters[done_int - 1].title if 1 <= done_int <= len(chapters) else ""
-            manager.append_log(job.id, "计划解析 %d/%d：%s" % (done_int, total_int or len(chapters), title))
-
-        plan_started = time.time()
-        if self.session_manager:
-            data = self.session_manager.call(
-                job.site_id, "build_download_plan", comic, chapters,
-                progress_cb=on_plan_progress, timeout=plan_timeout)
-        else:
-            data = [{"chapter_num": c.index, "title": c.title, "herf_list": [], "url": c.url} for c in chapters]
-        chapters_data = data if isinstance(data, list) else [data]
-        manager.append_log(job.id, "下载计划完成：%d 章，耗时 %.2fs" % (len(chapters_data), time.time() - plan_started))
-        planned_indices = {str(item.get("chapter_num")) for item in chapters_data
-                           if isinstance(item, dict) and item.get("chapter_num") is not None}
-        planned_urls = {str(item.get("url")) for item in chapters_data
-                        if isinstance(item, dict) and item.get("url")}
-        skipped_chapters = [
-            {"index": chapter.index, "title": chapter.title, "url": chapter.url}
-            for chapter in chapters
-            if str(chapter.index) not in planned_indices and str(chapter.url) not in planned_urls
-        ]
-        if skipped_chapters:
-            preview_skipped = "、".join(
-                "第%s章 %s" % (item["index"], item["title"]) for item in skipped_chapters[:12]
-            )
-            if len(skipped_chapters) > 12:
-                preview_skipped += " 等共%d章" % len(skipped_chapters)
-            manager.append_log(job.id, "计划跳过 %d 章（单章无图/源站屏蔽/超时等），其余章节继续下载：%s" % (
-                len(skipped_chapters), preview_skipped))
-        if skipped_chapters and not chapters_data:
-            raise ValueError("所选章节均无法解析（无可用图片），已跳过 %d 章" % len(skipped_chapters))
-        browser_render_job = bool((getattr(plugin, "CONFIG", {}) or {}).get("browser_render"))
-        total_images = 0 if browser_render_job else sum(len(item.get("herf_list", [])) for item in chapters_data)
-        manager.append_log(job.id, "计划摘要：图片总数=%d 渲染模式=%s" % (
-            total_images, (getattr(plugin, "CONFIG", {}) or {}).get("render_mode") or ("canvas" if browser_render_job else "http")))
-        manager.update_progress(job.id, chapters_total=len(chapters_data), images_total=total_images)
-        options = self._options(job, settings, plugin)
-        decrypt_map = {}
-        for item in chapters_data:
-            if isinstance(item, dict) and isinstance(item.get("decrypt_map"), dict):
-                decrypt_map.update(item["decrypt_map"])
-        if decrypt_map:
-            from dataclasses import replace
-            options = replace(options, decrypt_map=decrypt_map)
         os.makedirs(output_dir, exist_ok=True)
         comic_folder_name = safe_path_component(job.comic_title)
+        comic_dir = os.path.join(output_dir, comic_folder_name)
+        browser_render_job = bool((getattr(plugin, "CONFIG", {}) or {}).get("browser_render"))
+        render_mode = (getattr(plugin, "CONFIG", {}) or {}).get("render_mode") or (
+            "canvas" if browser_render_job else None)
+        state, resumed = self._load_section_state(manager, job, chunks, output_dir, comic_folder_name)
+        self._save_section_state(manager, job.id, state)
+        totals = self._state_totals(state)
+        if resumed:
+            manager.append_log(job.id, "检测到断点：已完成 %d/%d 节，继续未完成章节" % (
+                sum(1 for section in state["sections"] if section.get("status") in ("completed", "skipped")),
+                len(state["sections"])))
+        options = self._options(job, settings, plugin)
+        if totals["plan"]:
+            from downloader import save_image_urls_to_json
+            os.makedirs(comic_dir, exist_ok=True)
+            save_image_urls_to_json(totals["plan"], comic_folder_name, output_dir, options)
         if job.cover_media_id and self.image_service:
             try:
                 cover_data = self._await(self.image_service.fetch(job.cover_media_id))
-                comic_dir = os.path.join(output_dir, comic_folder_name)
                 os.makedirs(comic_dir, exist_ok=True)
                 ext = str(cover_data[2] or "jpg").lstrip(".")
                 target = os.path.join(comic_dir, "cover." + ext)
@@ -280,11 +399,16 @@ class DownloadRunner:
             except (OSError, RuntimeError, ValueError) as exc:
                 manager.append_log(job.id, "cover skipped: " + str(exc))
         manager.set_phase(job.id, "downloading")
-        manager.append_log(job.id, "开始下载：%d 章，目标目录=%s" % (
-            len(chapters_data), os.path.join(output_dir, comic_folder_name)))
+        manager.append_log(job.id, "开始下载：%d 章，目标目录=%s" % (len(chapters), comic_dir))
 
         state_lock = threading.Lock()
-        progress_state = {"images_done": 0, "images_total": total_images, "chapters_done": 0, "log_bucket": -1}
+        progress_state = {"images_done": totals["completed_images"],
+                          "images_total": totals["total_images"],
+                          "chapters_done": totals["completed_chapters"], "log_bucket": -1}
+        manager.update_progress(job.id, chapters_total=len(chapters),
+                                images_total=totals["total_images"],
+                                images_done=totals["completed_images"],
+                                chapters_done=totals["completed_chapters"])
 
         def progress(*args, **values):
             if cancel_event.is_set():
@@ -330,7 +454,7 @@ class DownloadRunner:
                         progress_state["log_bucket"] = bucket
                         log_line = "下载进度：%d/%d 张（%d%%），章节 %d/%d" % (
                             done_now, total_now, percent,
-                            progress_state["chapters_done"], len(chapters_data))
+                            progress_state["chapters_done"], len(chapters))
             manager.update_progress(job.id, downloaded_bytes=downloaded_bytes, **payload)
             if log_line:
                 manager.append_log(job.id, log_line)
@@ -342,14 +466,162 @@ class DownloadRunner:
         if func is None:
             from downloader import download_all_chapters
             func = download_all_chapters
-        value = func(chapters_data, comic_folder_name, output_dir,
-                     download_thread_count=options.download_thread_count, progress_callback=progress,
-                     max_retries=3, use_thread_only=options.use_thread_only,
-                     first_timeout=options.first_timeout, retry_timeout=options.retry_timeout,
-                     site_crawler=plugin, options=options)
-        failed, failed_path, should_zip = self._await(value)
-        if cancel_event.is_set():
-            raise JobCancelled()
+        decrypt_map = {}
+        processed_chapters = totals["completed_chapters"]
+        sections_should_zip = True
+        for section_index, chunk in enumerate(chunks, 1):
+            section = state["sections"][section_index - 1]
+            section_label = "第%d/%d节 " % (section_index, len(chunks)) if multi_section else ""
+            if section.get("status") in ("completed", "skipped"):
+                if resumed:
+                    manager.append_log(job.id, "%s已完成，跳过（断点续传）" % section_label)
+                continue
+
+            if not section.get("plan"):
+                chunk_timeout = self._plan_timeout(len(chunk))
+                if multi_section:
+                    manager.append_log(job.id, "%s开始整理下载计划：%d 章（第%s章-第%s章，超时上限 %d 秒）" % (
+                        section_label, len(chunk), chunk[0].index, chunk[-1].index, chunk_timeout))
+                else:
+                    manager.append_log(job.id, "开始整理下载计划：%d 章（超时上限 %d 秒）" % (
+                        len(chunk), chunk_timeout))
+
+                def on_plan_progress(done=0, total=0, *_args, _chunk=chunk, _label=section_label, **_kwargs):
+                    try:
+                        done_int = int(done)
+                        total_int = int(total)
+                    except (TypeError, ValueError):
+                        return
+                    title = _chunk[done_int - 1].title if 1 <= done_int <= len(_chunk) else ""
+                    manager.append_log(job.id, "%s计划解析 %d/%d：%s" % (
+                        _label, done_int, total_int or len(_chunk), title))
+
+                section_started = time.time()
+                try:
+                    if self.session_manager:
+                        data = self.session_manager.call(
+                            job.site_id, "build_download_plan", comic, chunk,
+                            progress_cb=on_plan_progress, timeout=chunk_timeout)
+                    else:
+                        data = [{"chapter_num": c.index, "title": c.title, "herf_list": [], "url": c.url} for c in chunk]
+                except BaseException:
+                    section["status"] = "pending"
+                    self._save_section_state(manager, job.id, state)
+                    raise
+                chunk_data = data if isinstance(data, list) else [data]
+                chunk_skipped = self._skipped_chapters(chunk, chunk_data)
+                section["plan"] = chunk_data
+                section["skipped"] = chunk_skipped
+                section["images_total"] = 0 if browser_render_job else sum(
+                    len(item.get("herf_list", [])) for item in chunk_data)
+                section["failed"] = []
+                section["status"] = "planned" if chunk_data else "skipped"
+                self._save_section_state(manager, job.id, state)
+                self._log_skipped_chapters(manager, job.id, chunk_skipped, prefix=section_label)
+                if multi_section:
+                    manager.append_log(job.id, "%s计划完成：%d 章，耗时 %.2fs" % (
+                        section_label, len(chunk_data), time.time() - section_started))
+                else:
+                    manager.append_log(job.id, "下载计划完成：%d 章，耗时 %.2fs" % (
+                        len(chunk_data), time.time() - section_started))
+                planned = [item for current in state["sections"] for item in (current.get("plan") or [])]
+                if planned:
+                    from downloader import save_image_urls_to_json
+                    os.makedirs(comic_dir, exist_ok=True)
+                    save_image_urls_to_json(planned, comic_folder_name, output_dir, options)
+                totals = self._state_totals(state)
+                with state_lock:
+                    progress_state["images_total"] = totals["total_images"]
+                manager.update_progress(job.id, images_total=totals["total_images"])
+            else:
+                if multi_section:
+                    manager.append_log(job.id, "%s复用已保存计划：%d 章" % (section_label, len(section["plan"])))
+                if not section.get("images_total") and section.get("plan"):
+                    section["images_total"] = 0 if browser_render_job else sum(
+                        len(item.get("herf_list", [])) for item in section["plan"])
+                    self._save_section_state(manager, job.id, state)
+                totals = self._state_totals(state)
+                with state_lock:
+                    progress_state["images_total"] = totals["total_images"]
+                manager.update_progress(job.id, images_total=totals["total_images"])
+
+            if section.get("status") == "skipped" or not section.get("plan"):
+                section["status"] = "skipped"
+                self._save_section_state(manager, job.id, state)
+                processed_chapters += len(chunk)
+                with state_lock:
+                    progress_state["chapters_done"] = min(len(chapters), processed_chapters)
+                manager.update_progress(job.id, chapters_done=min(len(chapters), processed_chapters))
+                continue
+
+            if multi_section:
+                manager.append_log(job.id, "%s开始下载：%d 章" % (section_label, len(section["plan"])))
+            for item in section["plan"]:
+                if isinstance(item, dict) and isinstance(item.get("decrypt_map"), dict):
+                    decrypt_map.update(item["decrypt_map"])
+            section_options = options
+            if decrypt_map:
+                from dataclasses import replace
+                section_options = replace(options, decrypt_map=decrypt_map)
+            download_kwargs = dict(
+                download_thread_count=section_options.download_thread_count, progress_callback=progress,
+                max_retries=3, use_thread_only=section_options.use_thread_only,
+                first_timeout=section_options.first_timeout, retry_timeout=section_options.retry_timeout,
+                site_crawler=plugin, options=section_options,
+                write_manifest=False, write_failed_json=False)
+            try:
+                value = func(section["plan"], comic_folder_name, output_dir, **download_kwargs)
+                section_failed, _, section_should_zip = self._await(value)
+            except JobCancelled:
+                section["status"] = "planned"
+                self._save_section_state(manager, job.id, state)
+                raise
+            except BaseException:
+                section["status"] = "failed"
+                self._save_section_state(manager, job.id, state)
+                raise
+            if cancel_event.is_set():
+                section["status"] = "planned"
+                self._save_section_state(manager, job.id, state)
+                raise JobCancelled()
+            section["failed"] = list(section_failed or [])
+            section["status"] = "completed" if not section["failed"] else "failed"
+            sections_should_zip = sections_should_zip and bool(section_should_zip)
+            self._save_section_state(manager, job.id, state)
+            processed_chapters += len(chunk)
+            with state_lock:
+                progress_state["chapters_done"] = min(len(chapters), processed_chapters)
+            manager.update_progress(job.id, chapters_done=min(len(chapters), processed_chapters))
+            if multi_section:
+                manager.append_log(job.id, "%s下载完成：失败图片 %d 张" % (
+                    section_label, len(section["failed"])))
+
+        totals = self._state_totals(state)
+        chapters_data = totals["plan"]
+        skipped_chapters = totals["skipped"]
+        failed = totals["failed"]
+        if skipped_chapters and not chapters_data:
+            deleter = getattr(manager, "delete_job_state", None)
+            if callable(deleter):
+                deleter(job.id)
+            raise ValueError("所选章节均无法解析（无可用图片），已跳过 %d 章" % len(skipped_chapters))
+        should_zip = sections_should_zip and all(section.get("status") in ("completed", "skipped")
+                                                 for section in state["sections"]) and not failed
+        failed_path = None
+        if failed:
+            from downloader import save_failed_json
+            site_name = getattr(plugin, "SITE_NAME", None) if plugin else None
+            failed_path = save_failed_json(failed, comic_folder_name, output_dir,
+                                           site_name=site_name, render_mode=render_mode)
+            should_zip = False
+        else:
+            for name in ("image_urls.json", "failed_images.json"):
+                path = os.path.join(comic_dir, name)
+                if os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
         manager.append_log(job.id, "下载阶段完成：失败图片 %d 张%s" % (
             len(failed or []), ("，失败清单=" + str(failed_path)) if failed_path else ""))
         if failed:
@@ -379,10 +651,9 @@ class DownloadRunner:
                   "failed_json_path": failed_path, "zip_path": zip_path,
                   "retryable": bool(failed_path or failed),
                   "skipped_chapters": skipped_chapters,
-                  "render_mode": (getattr(plugin, "CONFIG", {}) or {}).get("render_mode") or
-                  ("canvas" if (getattr(plugin, "CONFIG", {}) or {}).get("browser_render") else None),
+                  "render_mode": render_mode,
                   "dry_run": False}
-        manager.update_progress(job.id, chapters_done=len(chapters_data))
+        manager.update_progress(job.id, chapters_done=len(chapters))
         manager.append_log(job.id, "任务完成：输出目录=%s，失败图片=%d 张%s" % (
             output_dir, len(failed or []),
             ("，跳过章节=%d" % len(skipped_chapters)) if skipped_chapters else ""))

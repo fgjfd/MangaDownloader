@@ -103,7 +103,11 @@ def main():
         import traceback
         traceback.print_exc()
     finally:
-        crawler.page.close()
+        close = getattr(crawler, 'close', None)
+        if callable(close):
+            close()
+        else:
+            crawler.page.close()
         print("浏览器已关闭")
 
 

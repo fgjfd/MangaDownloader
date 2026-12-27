@@ -1,9 +1,30 @@
 import time
 import os
 import json
+import shutil
+import tempfile
+from pathlib import Path
 
 from config import DEFAULT_COOKIES_DIR
+from server import paths as app_paths
 from site_discovery import get_site_crawler_class
+
+
+def _cleanup_stale_profiles(root, prefix='comic_dl_', max_age_seconds=86400):
+    """Remove old browser-profile temp folders created by previous app runs."""
+    try:
+        root_path = Path(root)
+        if not root_path.is_dir():
+            return
+        cutoff = time.time() - max_age_seconds
+        for path in root_path.glob(prefix + '*'):
+            try:
+                if path.is_dir() and path.stat().st_mtime < cutoff:
+                    shutil.rmtree(str(path), ignore_errors=True)
+            except OSError:
+                continue
+    except OSError:
+        pass
 
 
 class ComicCrawler:
@@ -23,6 +44,7 @@ class ComicCrawler:
         self.login_mode = login_mode
         self.login_completed = False
         self.cookies_dir = cookies_dir if cookies_dir else DEFAULT_COOKIES_DIR
+        self.user_data_path = None
 
         # 站点是否需要浏览器：纯requests实现的站点（如喜漫漫画）声明NEEDS_BROWSER=False，
         # 跳过浏览器启动（浏览器打开慢、且favcomic等站点代理出口被WAF拦截需直连）
@@ -62,9 +84,14 @@ class ComicCrawler:
         co.set_local_port(debug_port)
         print(f"使用调试端口: {debug_port}")
         
-        # 每次启动使用独立的用户数据临时目录，避免复用残留目录导致浏览器进程连接异常
-        import tempfile
-        user_data_path = tempfile.mkdtemp(prefix='comic_dl_')
+        # 每次启动使用独立的用户数据目录，但放在程序自己的 data/browser_tmp 下，
+        # 不写入系统 %TEMP%，避免把浏览器缓存散落到用户临时目录。
+        base_tmp = app_paths.browser_tmp_dir()
+        base_tmp.mkdir(parents=True, exist_ok=True)
+        _cleanup_stale_profiles(base_tmp)
+        _cleanup_stale_profiles(Path(tempfile.gettempdir()))
+        user_data_path = tempfile.mkdtemp(prefix='comic_dl_', dir=str(base_tmp))
+        self.user_data_path = user_data_path
         co.set_user_data_path(user_data_path)
         
         # 禁用窗口遮挡检测与后台节流：窗口被遮挡/最小化时Chrome会把rAF节流到~1fps，
@@ -111,6 +138,25 @@ class ComicCrawler:
         # 有Cookie字符串时自动应用（登录态），后续所有请求/标签页均生效
         if self.cookie_str:
             self.set_cookie()
+
+    def cleanup_user_data(self):
+        """Remove this crawler's temporary browser profile directory."""
+        path = getattr(self, 'user_data_path', None)
+        self.user_data_path = None
+        if path:
+            shutil.rmtree(str(path), ignore_errors=True)
+
+    def close(self):
+        """Quit the browser and clean its temporary profile."""
+        page = getattr(self, 'page', None)
+        if page is not None:
+            try:
+                closer = getattr(page, 'quit', None) or getattr(page, 'close', None)
+                if callable(closer):
+                    closer()
+            except Exception:
+                pass
+        self.cleanup_user_data()
 
     def get_cookie_str_path(self):
         if not os.path.exists(self.cookies_dir):
